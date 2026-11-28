@@ -153,7 +153,6 @@ var retentionChecks = []check[*verifier]{
 	{"expired-snapshots-read-as-expired", (*verifier).expiredReadAsExpired},
 	{"failed-reads-were-expired", (*verifier).failedReadsWereExpired},
 	{"expiries-settled", (*verifier).expiriesSettled},
-	{"partition-index-restored", (*verifier).indexRestored},
 }
 
 // expiredReadAsExpired requires every snapshot an Expire report listed to

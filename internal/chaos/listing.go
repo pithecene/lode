@@ -51,11 +51,11 @@ func (v *verifier) partitionsCover(ctx context.Context) []string {
 	return bad
 }
 
-// indexRestored requires, after the final sweep, every committed snapshot to
-// be listed under each partition that holds one of its objects: Sweep restores
-// an index that a fault left incomplete (CONTRACT_RETENTION §Definition,
-// step 3).
-func (v *verifier) indexRestored(ctx context.Context) []string {
+// indexComplete requires every committed snapshot on a Hive dataset to appear
+// under Manifests(partition, RequireComplete: true) for each partition holding
+// one of its objects, even under writer faults without Sweep (CONTRACT_CORE
+// §Head Pointer, V1_API_DECISIONS D13).
+func (v *verifier) indexComplete(ctx context.Context) []string {
 	byPartition := make(map[string]map[lode.SnapshotID]struct{})
 	var bad []string
 	for _, id := range v.chain.ids() {
@@ -69,7 +69,7 @@ func (v *verifier) indexRestored(ctx context.Context) []string {
 				byPartition[partition] = listed
 			}
 			if _, ok := listed[id]; !ok {
-				bad = append(bad, fmt.Sprintf("after the final sweep, committed %s is missing from Manifests(%s)", id, partition))
+				bad = append(bad, fmt.Sprintf("committed %s is missing from Manifests(%s, RequireComplete)", id, partition))
 			}
 		}
 	}
@@ -88,8 +88,9 @@ func (v *verifier) listedIn(ctx context.Context, partition string) (map[lode.Sna
 // listed returns the snapshot IDs that Manifests yields under partition, the
 // zero value for the whole dataset.
 func (v *verifier) listed(ctx context.Context, partition lode.PartitionPath) (map[lode.SnapshotID]struct{}, error) {
+	opts := lode.ManifestListOptions{RequireComplete: partition.String() != ""}
 	ids := make(map[lode.SnapshotID]struct{})
-	for lm, err := range v.ds.Manifests(ctx, partition, lode.ManifestListOptions{}) {
+	for lm, err := range v.ds.Manifests(ctx, partition, opts) {
 		if err != nil {
 			return nil, err
 		}
