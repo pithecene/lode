@@ -40,7 +40,7 @@ func (d *writer) Expire(ctx context.Context, req ExpireRequest) (*ExpireReport, 
 	if err != nil {
 		return report, err
 	}
-	run := expiryRun{ds: d.dataset, sel: sel, head: head, listed: listing.listed, dryRun: req.DryRun}
+	run := expiryRun{ds: d.dataset, sel: sel, head: head, listed: listing.listed, direct: listing.direct, dryRun: req.DryRun}
 	for _, c := range listing.candidates {
 		outcome, err := run.expire(ctx, c)
 		report.record(outcome)
@@ -158,21 +158,35 @@ type snapshotKeys struct {
 	paths []string
 }
 
-// expiryCandidate is a selected snapshot: the manifest paths the listing
-// found and, for one selected by its tombstone alone, that tombstone.
+// expiryCandidate is a selected snapshot: the manifest and reference paths the
+// listing found and, for one selected by its tombstone alone, that tombstone.
 type expiryCandidate struct {
 	snapshotKeys
+	refs     []string
 	recorded *tombstone
 }
 
-// expiryListing is what Expire's one listing found: the candidates, oldest
-// first, and every listed key, which meters what the run deletes.
+// expiryListing is what Expire's selection found: the candidates, oldest
+// first, every listed key when a listing ran, and unindexed==true when
+// explicit IDs were resolved directly without a store listing.
 type expiryListing struct {
 	candidates []expiryCandidate
 	listed     map[string]struct{}
+	direct     bool
 }
 
 func (d *dataset) expiryListing(ctx context.Context, sel selection) (expiryListing, error) {
+	if len(sel.byTombstone) > 0 {
+		if !d.layout.supportsPartitions() {
+			return d.directExpiryListing(ctx, sel.byTombstone)
+		}
+		if err := d.refreshIndexComplete(ctx); err != nil {
+			return expiryListing{}, err
+		}
+		if d.indexComplete {
+			return d.directExpiryListing(ctx, sel.byTombstone)
+		}
+	}
 	keys, err := d.store.List(ctx, sel.listPrefix(d.layout, d.id))
 	if err != nil {
 		return expiryListing{}, fmt.Errorf("failed to list snapshots: %w", err)
@@ -181,10 +195,22 @@ func (d *dataset) expiryListing(ctx context.Context, sel selection) (expiryListi
 	for _, k := range keys {
 		listing.listed[k] = struct{}{}
 	}
+	refsByID := make(map[SnapshotID][]string)
+	for _, g := range groupBySnapshot(keys, d.objectsOfKind(referenceLeaf, sel.selects)) {
+		refsByID[g.id] = g.paths
+	}
 	withManifest := make(map[SnapshotID]struct{})
 	for _, g := range groupBySnapshot(keys, d.objectsOfKind(manifestLeaf, sel.selects)) {
 		withManifest[g.id] = struct{}{}
-		listing.candidates = append(listing.candidates, expiryCandidate{snapshotKeys: g})
+		listing.candidates = append(listing.candidates, expiryCandidate{snapshotKeys: g, refs: refsByID[g.id]})
+		delete(refsByID, g.id)
+	}
+	for id, rPaths := range refsByID {
+		withManifest[id] = struct{}{}
+		listing.candidates = append(listing.candidates, expiryCandidate{
+			snapshotKeys: snapshotKeys{id: id},
+			refs:         rPaths,
+		})
 	}
 	resumed, err := d.tombstoneCandidates(ctx, sel, withManifest)
 	if err != nil {
@@ -192,6 +218,38 @@ func (d *dataset) expiryListing(ctx context.Context, sel selection) (expiryListi
 	}
 	listing.candidates = append(listing.candidates, resumed...)
 	slices.SortFunc(listing.candidates, func(a, b expiryCandidate) int { return strings.Compare(string(a.id), string(b.id)) })
+	return listing, nil
+}
+
+func (d *dataset) directExpiryListing(ctx context.Context, ids []SnapshotID) (expiryListing, error) {
+	listing := expiryListing{direct: true}
+	for _, id := range ids {
+		canonical := d.layout.manifestPath(d.id, id)
+		if !d.layout.isObjectOf(d.id, id, manifestLeaf, canonical) {
+			continue
+		}
+		present, err := d.store.Exists(ctx, canonical)
+		if err != nil {
+			return expiryListing{}, fmt.Errorf("failed to check manifest %s: %w", canonical, err)
+		}
+		if present {
+			listing.candidates = append(listing.candidates, expiryCandidate{
+				snapshotKeys: snapshotKeys{id: id, paths: []string{canonical}},
+			})
+			continue
+		}
+		t, err := d.tombstones().lookup(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return expiryListing{}, err
+		}
+		listing.candidates = append(listing.candidates, expiryCandidate{
+			snapshotKeys: snapshotKeys{id: id},
+			recorded:     &t,
+		})
+	}
 	return listing, nil
 }
 
@@ -332,6 +390,7 @@ type expiryRun struct {
 	sel    selection
 	head   *headGuard
 	listed map[string]struct{}
+	direct bool
 	dryRun bool
 }
 
@@ -380,8 +439,12 @@ func (r expiryRun) expire(ctx context.Context, c expiryCandidate) (expiryOutcome
 		return out, nil
 	}
 	if r.dryRun {
+		present, pErr := r.present(ctx, split.owned)
+		if pErr != nil {
+			return out, pErr
+		}
 		out = out.expired(split)
-		out.deleted = r.present(split.owned)
+		out.deleted = present
 		return out, nil
 	}
 	return r.remove(ctx, c, plan, split, out)
@@ -470,22 +533,37 @@ func (r expiryRun) tombstoneFor(ctx context.Context, c expiryCandidate) (tombsto
 	return r.ds.tombstones().lookup(ctx, c.id)
 }
 
-// present meters objects: those the run's listing showed, so an object an
-// earlier interrupted run already deleted is not counted twice.
-func (r expiryRun) present(objects []ObjectRef) []ObjectRef {
-	return slices.DeleteFunc(slices.Clone(objects), func(obj ObjectRef) bool {
-		_, ok := r.listed[obj.Path]
-		return !ok
-	})
+// present meters objects: those the run's listing showed (or Exists confirms
+// when explicit IDs skipped listing), so an object an earlier interrupted run
+// already deleted is not counted twice.
+func (r expiryRun) present(ctx context.Context, objects []ObjectRef) ([]ObjectRef, error) {
+	if !r.direct {
+		return slices.DeleteFunc(slices.Clone(objects), func(obj ObjectRef) bool {
+			_, ok := r.listed[obj.Path]
+			return !ok
+		}), nil
+	}
+	var out []ObjectRef
+	for _, obj := range objects {
+		ok, err := r.ds.store.Exists(ctx, obj.Path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check data object %s: %w", obj.Path, err)
+		}
+		if ok {
+			out = append(out, obj)
+		}
+	}
+	return out, nil
 }
 
 // remove runs steps 1–4 from the plan: tombstone (unless recorded already),
-// canonical manifest, partition manifests, data. The snapshot is expired
-// once its canonical manifest is gone, so the verdict is set then, even if
-// a later step fails.
+// canonical manifest, partition references and legacy partition manifests, data.
+// The snapshot is expired once its canonical manifest is gone, so the verdict
+// is set then, even if a later step fails.
 func (r expiryRun) remove(ctx context.Context, c expiryCandidate, plan expiryPlan, split inventorySplit, out expiryOutcome) (expiryOutcome, error) {
 	d := r.ds
 	manifests := d.allManifestPaths(c.id, c.paths, plan.tomb.Objects)
+	references := d.allReferencePaths(c.id, c.refs, plan.tomb.Objects)
 	if !plan.recorded {
 		won, err := d.tombstones().record(ctx, plan.tomb)
 		if err != nil {
@@ -511,11 +589,24 @@ func (r expiryRun) remove(ctx context.Context, c expiryCandidate, plan expiryPla
 	if err := deleteObjects(ctx, d.store, manifests[1:]); err != nil {
 		return out, err
 	}
+	if err := deleteObjects(ctx, d.store, references); err != nil {
+		return out, err
+	}
 	for _, obj := range split.owned {
+		wasPresent := false
+		if r.direct {
+			var exErr error
+			wasPresent, exErr = d.store.Exists(ctx, obj.Path)
+			if exErr != nil {
+				return out, fmt.Errorf("failed to check data object %s: %w", obj.Path, exErr)
+			}
+		} else {
+			_, wasPresent = r.listed[obj.Path]
+		}
 		if err := deleteObject(ctx, d.store, obj.Path); err != nil {
 			return out, err
 		}
-		if _, ok := r.listed[obj.Path]; ok {
+		if wasPresent {
 			out.deleted = append(out.deleted, obj)
 		}
 	}
@@ -639,6 +730,35 @@ func (d *dataset) allManifestPaths(id SnapshotID, listed []string, objects []Obj
 	})
 	for _, p := range listed {
 		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func (d *dataset) allReferencePaths(id SnapshotID, listed []string, objects []ObjectRef) []string {
+	if !d.layout.supportsPartitions() {
+		return nil
+	}
+	var paths []string
+	seen := make(map[string]struct{})
+	for _, obj := range objects {
+		pk := d.layout.extractPartitionPath(obj.Path)
+		if pk == "" {
+			continue
+		}
+		p := d.layout.referencePathInPartition(d.id, id, pk)
+		if !d.layout.isObjectOf(d.id, id, referenceLeaf, p) {
+			continue
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			paths = append(paths, p)
+		}
+	}
+	for _, p := range listed {
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
 			paths = append(paths, p)
 		}
 	}

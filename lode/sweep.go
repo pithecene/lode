@@ -1,6 +1,7 @@
 package lode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
+	"github.com/pithecene/lode/internal/partref"
 	"github.com/pithecene/lode/internal/validate"
 )
 
@@ -53,7 +56,9 @@ type sweepInventory struct {
 	tombstones        []tombstone // valid tombstones, oldest first
 	invalidTombstones []string
 	manifests         map[SnapshotID][]string // every manifest key, by snapshot
+	references        map[SnapshotID][]string // every partition reference key, by snapshot
 	objects           []snapshotKeys          // every data object key, by snapshot
+	refOnly           []snapshotKeys          // snapshots with references and no listed data objects
 	dataOf            map[SnapshotID][]string // the same keys, looked up by snapshot
 	guard             headGuardian            // what the pointer says this run must not remove
 }
@@ -73,10 +78,20 @@ func (d *dataset) sweepInventory(ctx context.Context) (sweepInventory, error) {
 	for _, g := range groupBySnapshot(keys, d.objectsOfKind(manifestLeaf, all)) {
 		inv.manifests[g.id] = g.paths
 	}
+	refGroups := groupBySnapshot(keys, d.objectsOfKind(referenceLeaf, all))
+	inv.references = make(map[SnapshotID][]string, len(refGroups))
+	for _, g := range refGroups {
+		inv.references[g.id] = g.paths
+	}
 	inv.objects = groupBySnapshot(keys, d.objectsOfKind(dataLeaf, all))
 	inv.dataOf = make(map[SnapshotID][]string, len(inv.objects))
 	for _, g := range inv.objects {
 		inv.dataOf[g.id] = g.paths
+	}
+	for _, g := range refGroups {
+		if _, hasData := inv.dataOf[g.id]; !hasData {
+			inv.refOnly = append(inv.refOnly, g)
+		}
 	}
 	inv.guard, err = d.sweepGuard(ctx, inv)
 	return inv, err
@@ -122,8 +137,9 @@ func (d *dataset) rejectedTombstoneIDs(keys []string) map[SnapshotID]struct{} {
 // unknown. Lode never tombstones a head, so it only keeps a misplaced object
 // under expired/ or a stray object under the head's prefix from removing it.
 type headGuardian struct {
-	named   SnapshotID // the snapshot the pointer names, "" with no pointer
-	pending bool       // it has no manifest: a commit is pending
+	named       SnapshotID // the snapshot the pointer names, "" with no pointer
+	pending     bool       // it has no manifest: a commit is pending
+	recoverable bool       // pending head has a staged manifest for CompletePending
 }
 
 // holdsTombstone reports whether a tombstoned snapshot must stay unsettled:
@@ -133,19 +149,13 @@ func (g headGuardian) holdsTombstone(id SnapshotID) bool {
 }
 
 // holdsObjects reports whether a snapshot's objects are kept whatever the
-// listing shows: those of the committed head are never orphans. A crashed
-// commit the pointer still names is not committed, so its data ages out.
+// listing shows: those of the committed head, or of a pending head whose
+// staged manifest allows CompletePending to complete it, are never orphans.
+// An unrecoverable crashed commit with no staged manifest ages out past grace.
 func (g headGuardian) holdsObjects(id SnapshotID) bool {
-	return !g.pending && g.named != "" && id == g.named
+	return g.named != "" && id == g.named && (!g.pending || g.recoverable)
 }
 
-// sweepGuard reads the pointer once (CONTRACT_RETENTION §Head Protection):
-//   - a pointer naming a committed snapshot guards that one;
-//   - a pointer naming a snapshot with no manifest means a commit is
-//     pending and the head is unknown, so no tombstoned snapshot is settled
-//     this run (orphans past grace still are);
-//   - with no pointer, a dataset showing a manifest or a tombstone is
-//     refused with ErrHeadUncommitted, and one showing neither has no head.
 func (d *dataset) sweepGuard(ctx context.Context, inv sweepInventory) (headGuardian, error) {
 	head, err := d.history.ReadPointer(ctx)
 	if errors.Is(err, ErrNotFound) {
@@ -160,7 +170,11 @@ func (d *dataset) sweepGuard(ctx context.Context, inv sweepInventory) (headGuard
 	// One pointer read decides: the value just read is the one confirmed.
 	err = d.history.ConfirmCommitted(ctx, head)
 	if errors.Is(err, ErrHeadUncommitted) {
-		return headGuardian{named: head, pending: true}, nil
+		_, sErr := d.history.PeekStaged(ctx, head)
+		if sErr != nil && !errors.Is(sErr, ErrNotFound) {
+			return headGuardian{}, fmt.Errorf("failed to inspect staged head: %w", sErr)
+		}
+		return headGuardian{named: head, pending: true, recoverable: sErr == nil}, nil
 	}
 	return headGuardian{named: head}, err
 }
@@ -205,7 +219,9 @@ func (r sweepRun) settleOne(ctx context.Context, t tombstone, report *SweepRepor
 		r.settled[id] = t
 		return nil
 	}
-	paths := r.ds.allManifestPaths(id, r.inv.manifests[id], append(slices.Clone(t.Objects), refsTo(r.inv.dataOf[id])...))
+	inventoryRefs := append(slices.Clone(t.Objects), refsTo(r.inv.dataOf[id])...)
+	paths := r.ds.allManifestPaths(id, r.inv.manifests[id], inventoryRefs)
+	refPaths := r.ds.allReferencePaths(id, r.inv.references[id], inventoryRefs)
 	copies, err := r.ds.loadCopies(ctx, id, paths, nil)
 	if err != nil {
 		return err
@@ -219,23 +235,42 @@ func (r sweepRun) settleOne(ctx context.Context, t tombstone, report *SweepRepor
 		r.held[id] = struct{}{}
 		return nil
 	}
-	if len(copies) > 0 && !r.dryRun {
-		if err := deleteObjects(ctx, r.ds.store, paths); err != nil {
+	hasRefs, err := r.ds.anyPresent(ctx, refPaths)
+	if err != nil {
+		return err
+	}
+	removedIndex := len(copies) > 0 || hasRefs
+	if removedIndex && !r.dryRun {
+		if err := deleteObjects(ctx, r.ds.store, slices.Concat(paths, refPaths)); err != nil {
 			return err
 		}
 	}
 	r.settled[id], r.cleared[id] = t, struct{}{}
-	if len(copies) > 0 {
+	if removedIndex {
 		report.Settled = append(report.Settled, id)
 	}
 	return nil
 }
 
-// nothingLeft reports whether the listing showed neither a manifest nor a
-// data object of the snapshot.
+// nothingLeft reports whether the listing showed neither a manifest, a
+// partition reference, nor a data object of the snapshot.
 func (r sweepRun) nothingLeft(id SnapshotID) bool {
 	_, manifests := r.inv.manifests[id]
-	return !manifests && len(r.inv.dataOf[id]) == 0
+	_, refs := r.inv.references[id]
+	return !manifests && !refs && len(r.inv.dataOf[id]) == 0
+}
+
+func (d *dataset) anyPresent(ctx context.Context, paths []string) (bool, error) {
+	for _, p := range paths {
+		ok, err := d.store.Exists(ctx, p)
+		if err != nil {
+			return false, fmt.Errorf("failed to check %s: %w", p, err)
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // refsTo wraps object paths as ObjectRefs, from which manifest paths derive.
@@ -325,12 +360,31 @@ func (r sweepRun) reclaim(ctx context.Context, report *SweepReport) error {
 		if !act.reclaim {
 			continue
 		}
+		for _, refPath := range r.inv.references[g.id] {
+			if err := r.delete(ctx, refPath); err != nil {
+				return err
+			}
+		}
 		sizes := recordedSizes(r.settled[g.id])
 		for _, p := range g.paths {
 			if err := r.delete(ctx, p); err != nil {
 				return err
 			}
 			report.count(p, sizes, act.orphan)
+		}
+	}
+	for _, g := range r.inv.refOnly {
+		act, err := r.actionFor(ctx, g)
+		if err != nil {
+			return err
+		}
+		if !act.reclaim {
+			continue
+		}
+		for _, refPath := range g.paths {
+			if err := r.delete(ctx, refPath); err != nil {
+				return err
+			}
 		}
 	}
 	return r.reclaimUnlisted(ctx)
@@ -371,11 +425,52 @@ func (r sweepRun) actionFor(ctx context.Context, g snapshotKeys) (objectAction, 
 	if !act.orphan {
 		return act, nil
 	}
-	live, err := r.ds.anyManifest(ctx, g.id, r.ds.allManifestPaths(g.id, nil, refsTo(g.paths)))
+	derived := r.ds.allManifestPaths(g.id, nil, refsTo(g.paths))
+	live, err := r.ds.anyManifest(ctx, g.id, derived)
 	if err != nil || live {
 		return objectAction{}, err
 	}
+	if !r.dryRun && history.IsGeneratedID(g.id) {
+		keep, fenceErr := r.fenceOrphanCommit(ctx, g.id, derived)
+		if fenceErr != nil || keep {
+			return objectAction{}, fenceErr
+		}
+	}
 	return act, nil
+}
+
+// fenceOrphanCommit writes aborted/<id>.json before deleting any object of an
+// uncommitted snapshot past grace, then re-checks canonical manifest existence
+// and the head pointer so a writer that won CAS just before the fence is never
+// stripped of its objects.
+func (r sweepRun) fenceOrphanCommit(ctx context.Context, id SnapshotID, derived []string) (keep bool, err error) {
+	data, err := partref.EncodeAbortedCommit(string(r.ds.id), string(id), time.Now())
+	if err != nil {
+		return false, err
+	}
+	abortPath := r.ds.layout.abortedPath(r.ds.id, id)
+	if putErr := r.ds.store.Put(ctx, abortPath, bytes.NewReader(data)); putErr != nil && !errors.Is(putErr, ErrPathExists) {
+		return false, fmt.Errorf("failed to write abort fence %s: %w", abortPath, putErr)
+	}
+	live, err := r.ds.anyManifest(ctx, id, derived)
+	if err != nil {
+		return true, err
+	}
+	if live {
+		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
+		return true, nil
+	}
+	head, pErr := r.ds.history.ReadPointer(ctx)
+	if pErr != nil && !errors.Is(pErr, ErrNotFound) {
+		return true, pErr
+	}
+	if pErr == nil && head == id {
+		if _, sErr := r.ds.history.PeekStaged(ctx, id); sErr == nil {
+			errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r sweepRun) delete(ctx context.Context, p string) error {

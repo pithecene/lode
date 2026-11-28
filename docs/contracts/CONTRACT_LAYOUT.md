@@ -27,7 +27,8 @@ A dataset's object keys are determined by two orthogonal choices:
 
 1. **Root path topology (`RootOption`)**: internal segment names are fixed
    constants (`datasets`, `snapshots`, `partitions`, `segments`,
-   `manifest.json`, `data`, `expired`, `staged`, and `latest`). By default,
+   `manifest.json`, `reference`, `index-complete.json`, `data`, `expired`,
+   `staged`, `aborted`, and `latest`). By default,
    datasets live under `datasets/<id>/...`. Passing `WithFlatPaths()` to
    `Open` or `OpenReadOnly` omits `datasets/` and, on unpartitioned layouts,
    `snapshots/`. To place a root beneath an arbitrary bucket or directory
@@ -45,7 +46,8 @@ A dataset's object keys are determined by two orthogonal choices:
   - Head pointer: `datasets/<id>/latest`
 - **Default Hive-partitioned**:
   - Canonical manifest: `datasets/<id>/segments/<snapshot>/manifest.json`
-  - Partition manifests: `datasets/<id>/partitions/<k=v>.../segments/<snapshot>/manifest.json`
+  - Partition references (`1.3.0`+): `datasets/<id>/partitions/<k=v>.../segments/<snapshot>/reference`
+  - Legacy partition manifests (`1.0.0`–`1.2.0`): `datasets/<id>/partitions/<k=v>.../segments/<snapshot>/manifest.json`
   - Data objects: `datasets/<id>/partitions/<k=v>.../segments/<snapshot>/data/<file>`
   - Head pointer: `datasets/<id>/latest`
 - **Flat unpartitioned (`WithFlatPaths()`)**:
@@ -54,7 +56,8 @@ A dataset's object keys are determined by two orthogonal choices:
   - Head pointer: `<id>/latest`
 - **Flat Hive-partitioned (`WithFlatPaths()`)**:
   - Canonical manifest: `<id>/segments/<snapshot>/manifest.json`
-  - Partition manifests: `<id>/partitions/<k=v>.../segments/<snapshot>/manifest.json`
+  - Partition references (`1.3.0`+): `<id>/partitions/<k=v>.../segments/<snapshot>/reference`
+  - Legacy partition manifests (`1.0.0`–`1.2.0`): `<id>/partitions/<k=v>.../segments/<snapshot>/manifest.json`
   - Data objects: `<id>/partitions/<k=v>.../segments/<snapshot>/data/<file>`
   - Head pointer: `<id>/latest`
 
@@ -63,6 +66,8 @@ Auxiliary control paths on every dataset layout (`<dataset dir>` is
 - Staged commit manifests: `<dataset dir>/staged/<snapshot>/<attempt>.json`
   (6-digit zero-padded attempt index; legacy `<dataset dir>/staged/<snapshot>.json`
   remains readable)
+- Index-completeness marker (Hive `1.3.0`+): `<dataset dir>/index-complete.json`
+- Orphan-commit abort fences: `<dataset dir>/aborted/<snapshot>.json`
 - Expiry tombstones: `<dataset dir>/expired/<snapshot>`
 
 ### Topology Persistence and Compatibility
@@ -85,9 +90,16 @@ Auxiliary control paths on every dataset layout (`<dataset dir>` is
 
 - Hive layouts MUST anchor partition paths under `partitions/<k1=v1>/<k2=v2>...`
   so prefix listings prune non-matching partitions at the store level.
-- Each Hive commit MUST write its canonical manifest first and then write an
-  identical manifest copy under each touched partition's `segments/<snapshot>/manifest.json`
-  ([`CONTRACT_CORE.md`](CONTRACT_CORE.md) §Head Pointer).
+- Each format `1.3.0` Hive commit (`publication_protocol: "index-first-v1"`) MUST
+  persist an immutable `lode-partition-ref@1.0.0` reference object under each
+  touched partition's `segments/<snapshot>/reference` before advancing `latest`
+  via `CompareAndSwap`, and persist only the canonical manifest under
+  `segments/<snapshot>/manifest.json` after `CompareAndSwap` (plus
+  `<dataset dir>/index-complete.json` on the initial commit of a `1.3.0` Hive
+  dataset; [`CONTRACT_CORE.md`](CONTRACT_CORE.md) §Head Pointer). Pre-`1.3.0`
+  Hive commits persisted duplicate `manifest.json` copies under each touched
+  partition's `segments/<snapshot>/manifest.json` after the canonical manifest;
+  readers accept both forms.
 - Each Hive key MUST be a single canonical path segment without `=`.
   Partition values format `time.Time` as `2006-01-02` and strings/scalars via
   URL path escaping so partition segments never contain `/` or `.` / `..`

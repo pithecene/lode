@@ -37,23 +37,24 @@ func TestRootPaths_Flat(t *testing.T) {
 		"events/" + string(plainSnap.ID) + "/data/data",
 		"events/" + string(plainSnap.ID) + "/manifest.json",
 		"events/latest",
+		"logs/index-complete.json",
 		"logs/latest",
 		"logs/partitions/day=d1/segments/" + string(snap.ID) + "/data/data",
-		"logs/partitions/day=d1/segments/" + string(snap.ID) + "/manifest.json",
+		"logs/partitions/day=d1/segments/" + string(snap.ID) + "/reference",
 		"logs/segments/" + string(snap.ID) + "/manifest.json",
 	}
 	if got := storeKeys(t, store); !slices.Equal(got, want) {
 		t.Errorf("keys = %v, want %v", got, want)
 	}
 
-	// Format 1.2.0 persists "objects" and "flat":true, omitting 1.1.0 "paths" and "files".
+	// Format 1.3.0 persists "objects" and "flat":true, omitting 1.1.0 "paths" and "files".
 	rawFlat := readObject(t, store, "events/"+string(plainSnap.ID)+"/manifest.json")
 	var wireFlat map[string]any
 	if err := json.Unmarshal([]byte(rawFlat), &wireFlat); err != nil {
 		t.Fatal(err)
 	}
-	if wireFlat["format_version"] != "1.2.0" || wireFlat["flat"] != true || wireFlat["objects"] == nil || wireFlat["files"] != nil || wireFlat["paths"] != nil {
-		t.Errorf("flat 1.2.0 manifest wire JSON = %s", rawFlat)
+	if wireFlat["format_version"] != "1.3.0" || wireFlat["flat"] != true || wireFlat["objects"] == nil || wireFlat["files"] != nil || wireFlat["paths"] != nil {
+		t.Errorf("flat 1.3.0 manifest wire JSON = %s", rawFlat)
 	}
 
 	// Default root omits "flat", "paths", and "files".
@@ -67,8 +68,8 @@ func TestRootPaths_Flat(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawDef), &wireDef); err != nil {
 		t.Fatal(err)
 	}
-	if wireDef["format_version"] != "1.2.0" || wireDef["flat"] != nil || wireDef["objects"] == nil || wireDef["files"] != nil || wireDef["paths"] != nil {
-		t.Errorf("default 1.2.0 manifest wire JSON = %s", rawDef)
+	if wireDef["format_version"] != "1.3.0" || wireDef["flat"] != nil || wireDef["objects"] == nil || wireDef["files"] != nil || wireDef["paths"] != nil {
+		t.Errorf("default 1.3.0 manifest wire JSON = %s", rawDef)
 	}
 
 	if _, err := root.ListDatasets(t.Context(), DatasetListOptions{}); !errors.Is(err, ErrDatasetsNotModeled) {

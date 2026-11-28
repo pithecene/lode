@@ -170,6 +170,9 @@ func pendingDatasetCommit(ctx context.Context, store Store, id DatasetID, head S
 		if !l.supportsPartitions() {
 			continue
 		}
+		if complete, err := store.Exists(ctx, l.indexCompletePath(id)); err == nil && complete {
+			continue
+		}
 		keys, err := store.List(ctx, l.partitionsPrefix(id, ""))
 		if err != nil {
 			return fmt.Errorf("failed to resolve head: %w", err)

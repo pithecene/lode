@@ -2271,24 +2271,28 @@ func TestDataset_HiveLayout(t *testing.T) {
 			t.Fatalf("canonical manifest not found at %s", canonicalPath)
 		}
 
-		// Partition paths must also exist.
-		partPaths := []string{
-			"datasets/test-ds/partitions/day=2024-01-15/segments/" + string(snap.ID) + "/manifest.json",
-			"datasets/test-ds/partitions/day=2024-01-16/segments/" + string(snap.ID) + "/manifest.json",
+		// Partition reference paths must exist (no duplicate manifest.json copies).
+		partRefs := []string{
+			"datasets/test-ds/partitions/day=2024-01-15/segments/" + string(snap.ID) + "/reference",
+			"datasets/test-ds/partitions/day=2024-01-16/segments/" + string(snap.ID) + "/reference",
 		}
-		for _, pp := range partPaths {
-			exists, err := fs.Exists(t.Context(), pp)
+		for _, pr := range partRefs {
+			exists, err := fs.Exists(t.Context(), pr)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !exists {
-				t.Fatalf("partition manifest not found at %s", pp)
+				t.Fatalf("partition reference not found at %s", pr)
 			}
+		}
+		dupManifest := "datasets/test-ds/partitions/day=2024-01-15/segments/" + string(snap.ID) + "/manifest.json"
+		if exists, err := fs.Exists(t.Context(), dupManifest); err != nil || exists {
+			t.Fatalf("unexpected duplicate partition manifest at %s (err=%v)", dupManifest, err)
 		}
 	})
 
 	// TestDataset_HiveLayout_BackwardCompat_FallbackScan verifies that Snapshot(ctx, id)
-	// falls back to findSnapshotByID when the canonical manifest is missing (pre-fix data).
+	// falls back to findSnapshotByID when opening an unmigrated pre-canonical Hive dataset.
 	t.Run("backward compat fallback scan", func(t *testing.T) {
 		mem := NewMemory()
 		fs := testutil.NewFaultStore(mem)
@@ -2308,16 +2312,33 @@ func TestDataset_HiveLayout(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Simulate pre-fix data: delete the canonical manifest.
+		// Simulate pre-canonical 1.2.0 Hive data: move manifest to partition path and remove 1.3.0 markers.
 		canonicalPath := "datasets/test-ds/segments/" + string(snap.ID) + "/manifest.json"
-		if err := mem.Delete(t.Context(), canonicalPath); err != nil {
+		legacyPartManifest := "datasets/test-ds/partitions/day=2024-01-15/segments/" + string(snap.ID) + "/manifest.json"
+		m := readManifest(t, mem, canonicalPath)
+		m.FormatVersion = "1.2.0"
+		m.PublicationProtocol = ""
+		m.PartitionIndex = ""
+		writeManifestAt(t, mem, legacyPartManifest, m)
+		for _, del := range []string{
+			canonicalPath,
+			"datasets/test-ds/partitions/day=2024-01-15/segments/" + string(snap.ID) + "/reference",
+			"datasets/test-ds/index-complete.json",
+		} {
+			if err := mem.Delete(t.Context(), del); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		legacyDS, err := Open(factory).Records(t.Context(), "test-ds", JSONL[D](), hive("day"))
+		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Snapshot should still work via findSnapshotByID fallback.
-		got, err := ds.Snapshot(t.Context(), snap.ID)
+		// Snapshot should work via findSnapshotByID fallback on unmigrated dataset.
+		got, err := legacyDS.Snapshot(t.Context(), snap.ID)
 		if err != nil {
-			t.Fatalf("Snapshot(%s) failed after canonical delete: %v", snap.ID, err)
+			t.Fatalf("Snapshot(%s) failed on pre-canonical Hive snapshot: %v", snap.ID, err)
 		}
 		if got.ID != snap.ID {
 			t.Fatalf("expected snapshot ID %s, got %s", snap.ID, got.ID)

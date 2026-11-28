@@ -161,9 +161,9 @@ func isPointerRemoved(ctx context.Context, store ObjectStore, pointer string) (b
 
 // ListPartitions returns the canonical partition paths present in the dataset's
 // committed snapshots, sorted lexicographically. On Hive layouts, partition
-// paths are derived directly from listed partition-manifest keys (0 manifest Gets when
-// all snapshots are indexed); canonical-only snapshots whose partition index
-// was not yet persisted are loaded individually.
+// paths are derived directly from listed partition reference or manifest keys
+// (0 manifest Gets when all snapshots are indexed); canonical-only snapshots
+// whose partition index was not yet persisted are loaded individually.
 func (d *dataset) ListPartitions(ctx context.Context, opts PartitionListOptions) ([]PartitionPath, error) {
 	if !validPartitionPrefix(opts.Prefix) {
 		return nil, ErrInvalidPath
@@ -171,7 +171,6 @@ func (d *dataset) ListPartitions(ctx context.Context, opts PartitionListOptions)
 	if opts.Prefix != "" && !d.layout.supportsPartitions() {
 		return nil, ErrNotPartitioned
 	}
-
 	if err := d.history.CheckLive(ctx); err != nil {
 		return nil, err
 	}
@@ -183,88 +182,196 @@ func (d *dataset) ListPartitions(ctx context.Context, opts PartitionListOptions)
 	if err != nil {
 		return nil, err
 	}
-	expFilter, err := d.newExpiryFilter(ctx, paths, prefix)
+	partitions, anyManifest, err := d.extractListedPartitions(ctx, paths, prefix, opts.Prefix)
 	if err != nil {
 		return nil, err
 	}
-
-	anyManifest := false
-	seenPartitions := make(map[string]struct{})
-	indexedSnapshots := make(map[SnapshotID]struct{})
-	type snapPart struct {
-		id   SnapshotID
-		part string
-	}
-	indexedParts := make(map[SnapshotID]map[string]struct{})
-	var dataPairs []snapPart
-	var canonical []listedManifest
-	partitions := []PartitionPath{}
-
-	for _, p := range paths {
-		sp, ok := d.layout.parse(p)
-		if !ok {
-			continue
-		}
-		if sp.kind == dataLeaf {
-			if sp.snapshot != "" && sp.partition != "" {
-				dataPairs = append(dataPairs, snapPart{id: sp.snapshot, part: sp.partition})
-			}
-			continue
-		}
-		if sp.kind != manifestLeaf {
-			continue
-		}
-		skip, err := expFilter.skipSnapshot(ctx, sp.snapshot)
-		if err != nil {
-			return nil, err
-		}
-		if skip {
-			continue
-		}
-		anyManifest = true
-		if sp.snapshot == "" || !d.layout.supportsPartitions() {
-			continue
-		}
-		if sp.partition == "" {
-			canonical = append(canonical, listedManifest{id: sp.snapshot, path: p})
-			continue
-		}
-		indexedSnapshots[sp.snapshot] = struct{}{}
-		addIndexedPartition(indexedParts, sp.snapshot, sp.partition)
-		if _, dup := seenPartitions[sp.partition]; !dup && strings.HasPrefix(sp.partition, opts.Prefix) {
-			partPath, err := listedPartitionPath(sp.partition, p)
-			if err != nil {
-				return nil, err
-			}
-			seenPartitions[sp.partition] = struct{}{}
-			partitions = append(partitions, partPath)
-		}
-	}
-
 	if !anyManifest {
 		if opts.Prefix == "" {
 			return nil, ErrNotFound
 		}
 		return partitions, nil
 	}
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i].path < partitions[j].path })
+	return cursorWindow(partitions, func(p PartitionPath) bool { return p.path > opts.StartAfter.path }, opts.Limit), nil
+}
+
+type rawPartitionScan struct {
+	canonicalSet    map[SnapshotID]struct{}
+	canonical       []listedManifest
+	refByPart       map[string][]SnapshotID
+	refSource       map[string]string
+	legacyManifests []listedManifest
+	dataPairs       []snapPartPair
+}
+
+type snapPartPair struct {
+	id   SnapshotID
+	part string
+}
+
+func (d *dataset) scanPartitionKeys(paths []string) rawPartitionScan {
+	scan := rawPartitionScan{
+		canonicalSet: make(map[SnapshotID]struct{}),
+		refByPart:    make(map[string][]SnapshotID),
+		refSource:    make(map[string]string),
+	}
+	refPairs := make(map[snapPartPair]struct{})
+	var rawLegacy []listedManifest
+	for _, p := range paths {
+		sp, ok := d.layout.parse(p)
+		if !ok {
+			continue
+		}
+		switch sp.kind {
+		case dataLeaf:
+			if sp.snapshot != "" && sp.partition != "" {
+				scan.dataPairs = append(scan.dataPairs, snapPartPair{id: sp.snapshot, part: sp.partition})
+			}
+		case referenceLeaf:
+			if sp.snapshot != "" && sp.partition != "" {
+				scan.refByPart[sp.partition] = append(scan.refByPart[sp.partition], sp.snapshot)
+				if _, has := scan.refSource[sp.partition]; !has {
+					scan.refSource[sp.partition] = p
+				}
+				refPairs[snapPartPair{id: sp.snapshot, part: sp.partition}] = struct{}{}
+			}
+		case manifestLeaf:
+			if !d.layout.supportsPartitions() || sp.partition == "" {
+				if sp.snapshot != "" {
+					scan.canonicalSet[sp.snapshot] = struct{}{}
+					scan.canonical = append(scan.canonical, listedManifest{id: sp.snapshot, path: p})
+				} else {
+					scan.canonical = append(scan.canonical, listedManifest{path: p})
+				}
+				continue
+			}
+			rawLegacy = append(rawLegacy, listedManifest{id: sp.snapshot, partition: sp.partition, path: p})
+		}
+	}
+	for _, m := range rawLegacy {
+		if _, covered := refPairs[snapPartPair{id: m.id, part: m.partition}]; !covered {
+			scan.legacyManifests = append(scan.legacyManifests, m)
+		}
+	}
+	return scan
+}
+
+func (d *dataset) extractListedPartitions(ctx context.Context, paths []string, listPrefix, filterPrefix string) ([]PartitionPath, bool, error) {
+	scan := d.scanPartitionKeys(paths)
+	anyManifest := len(scan.canonical) > 0
 	if !d.layout.supportsPartitions() {
-		return partitions, nil
+		return []PartitionPath{}, anyManifest, nil
+	}
+
+	seenPartitions := make(map[string]struct{})
+	indexedSnapshots := make(map[SnapshotID]struct{})
+	indexedParts := make(map[SnapshotID]map[string]struct{})
+	partitions := []PartitionPath{}
+
+	// 1. Evaluate referenceLeaf partitions (canonical manifest is sole authority).
+	partKeys := make([]string, 0, len(scan.refByPart))
+	for part := range scan.refByPart {
+		partKeys = append(partKeys, part)
+	}
+	slices.Sort(partKeys)
+	for _, part := range partKeys {
+		ids := scan.refByPart[part]
+		live, err := d.confirmReferencedPartition(ctx, ids, part, filterPrefix == "", scan.canonicalSet, indexedSnapshots, indexedParts)
+		if err != nil {
+			return nil, false, err
+		}
+		if !live {
+			continue
+		}
+		anyManifest = true
+		if strings.HasPrefix(part, filterPrefix) {
+			partPath, err := listedPartitionPath(part, scan.refSource[part])
+			if err != nil {
+				return nil, false, err
+			}
+			seenPartitions[part] = struct{}{}
+			partitions = append(partitions, partPath)
+		}
+	}
+
+	// 2. Evaluate legacy partition manifest.json copies (only when present without a reference).
+	if len(scan.legacyManifests) > 0 {
+		expFilter, err := d.newExpiryFilter(ctx, paths, listPrefix)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, m := range scan.legacyManifests {
+			skip, err := expFilter.skipSnapshot(ctx, m.id)
+			if err != nil {
+				return nil, false, err
+			}
+			if skip {
+				continue
+			}
+			anyManifest = true
+			if m.id == "" {
+				continue
+			}
+			indexedSnapshots[m.id] = struct{}{}
+			addIndexedPartition(indexedParts, m.id, m.partition)
+			if _, dup := seenPartitions[m.partition]; !dup && strings.HasPrefix(m.partition, filterPrefix) {
+				partPath, err := listedPartitionPath(m.partition, m.path)
+				if err != nil {
+					return nil, false, err
+				}
+				seenPartitions[m.partition] = struct{}{}
+				partitions = append(partitions, partPath)
+			}
+		}
+	}
+
+	if !anyManifest {
+		return partitions, false, nil
 	}
 
 	partialSnapshots := make(map[SnapshotID]struct{})
-	for _, dp := range dataPairs {
+	for _, dp := range scan.dataPairs {
 		if _, indexed := indexedParts[dp.id][dp.part]; !indexed {
 			partialSnapshots[dp.id] = struct{}{}
 		}
 	}
+	partitions, err := d.collectUnindexedPartitions(ctx, scan.canonical, indexedSnapshots, partialSnapshots, seenPartitions, filterPrefix, partitions)
+	return partitions, true, err
+}
 
-	partitions, err = d.collectUnindexedPartitions(ctx, canonical, indexedSnapshots, partialSnapshots, seenPartitions, opts.Prefix, partitions)
-	if err != nil {
-		return nil, err
+func (d *dataset) confirmReferencedPartition(
+	ctx context.Context,
+	ids []SnapshotID,
+	part string,
+	fullDatasetListed bool,
+	canonicalSet map[SnapshotID]struct{},
+	indexedSnapshots map[SnapshotID]struct{},
+	indexedParts map[SnapshotID]map[string]struct{},
+) (bool, error) {
+	if fullDatasetListed {
+		live := false
+		for _, id := range ids {
+			if _, ok := canonicalSet[id]; ok {
+				live = true
+				indexedSnapshots[id] = struct{}{}
+				addIndexedPartition(indexedParts, id, part)
+			}
+		}
+		return live, nil
 	}
-
-	sort.Slice(partitions, func(i, j int) bool { return partitions[i].path < partitions[j].path })
-	return cursorWindow(partitions, func(p PartitionPath) bool { return p.path > opts.StartAfter.path }, opts.Limit), nil
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	for i := len(sorted) - 1; i >= 0; i-- {
+		ok, err := d.store.Exists(ctx, d.layout.manifestPath(d.id, sorted[i]))
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func addIndexedPartition(indexedParts map[SnapshotID]map[string]struct{}, id SnapshotID, part string) {
@@ -336,37 +443,53 @@ func (d *dataset) Manifests(ctx context.Context, partition PartitionPath, opts M
 			yield(LoadedManifest{}, err)
 			return
 		}
-		listing, err := d.listManifests(ctx, d.layout.snapshotsPrefixForPartition(d.id, partition.path))
+		if partition.path != "" && opts.RequireComplete {
+			if err := d.refreshIndexComplete(ctx); err != nil {
+				yield(LoadedManifest{}, err)
+				return
+			}
+			if !d.indexComplete {
+				yield(LoadedManifest{}, fmt.Errorf("lode: dataset %s: %w", d.id, ErrIndexIncomplete))
+				return
+			}
+		}
+		listing, err := d.listManifests(ctx, d.layout.snapshotsPrefixForPartition(d.id, partition.path), partition.path)
 		if err != nil {
 			yield(LoadedManifest{}, err)
 			return
 		}
 		if !listing.any {
-			if partition.path == "" {
-				yield(LoadedManifest{}, ErrNotFound)
-				return
-			}
-			committed, commErr := d.history.HasCommitted(ctx)
-			if commErr != nil {
-				yield(LoadedManifest{}, commErr)
-				return
-			}
-			if !committed {
-				yield(LoadedManifest{}, ErrNotFound)
-			}
+			d.yieldEmptyListing(ctx, partition.path, yield)
 			return
 		}
-		d.yieldLoaded(ctx, inRefOrder(listing.manifests), listing.tombstoned, opts, yield)
+		d.yieldLoaded(ctx, partition.path, inRefOrder(listing.manifests), listing.tombstoned, opts, yield)
 	}
 }
 
-func (d *dataset) yieldLoaded(ctx context.Context, listed []listedManifest, tombstoned map[SnapshotID]struct{}, opts ManifestListOptions, yield func(LoadedManifest, error) bool) {
+func (d *dataset) yieldEmptyListing(ctx context.Context, partition string, yield func(LoadedManifest, error) bool) {
+	if partition == "" {
+		yield(LoadedManifest{}, ErrNotFound)
+		return
+	}
+	committed, err := d.history.HasCommitted(ctx)
+	if err != nil {
+		yield(LoadedManifest{}, err)
+		return
+	}
+	if !committed {
+		yield(LoadedManifest{}, ErrNotFound)
+	}
+}
+
+func (d *dataset) yieldLoaded(ctx context.Context, partition string, listed []listedManifest, tombstoned map[SnapshotID]struct{}, opts ManifestListOptions, yield func(LoadedManifest, error) bool) {
 	// listed is in ref order, so the manifests after the cursor are a suffix.
-	window := listed[sort.Search(len(listed), func(i int) bool {
+	start := sort.Search(len(listed), func(i int) bool {
 		return manifestRefLess(opts.StartAfter, ManifestRef{ID: listed[i].id, Partition: PartitionPath{path: listed[i].partition}})
-	}):]
+	})
+	window := listed[start:]
+	checkExistenceOnZero := start == 0 && (opts.Limit <= 0 || len(window) == 0)
 	if opts.Prefetch > 0 {
-		d.yieldPrefetched(ctx, window, tombstoned, opts, yield)
+		d.yieldPrefetched(ctx, partition, window, tombstoned, opts, checkExistenceOnZero, yield)
 		return
 	}
 	yielded := 0
@@ -374,7 +497,7 @@ func (d *dataset) yieldLoaded(ctx context.Context, listed []listedManifest, tomb
 		if opts.Limit > 0 && yielded == opts.Limit {
 			return
 		}
-		r := d.loadWindowed(ctx, m, tombstoned)
+		r := d.loadWindowed(ctx, partition, m, tombstoned)
 		if r.skip {
 			continue
 		}
@@ -382,6 +505,9 @@ func (d *dataset) yieldLoaded(ctx context.Context, listed []listedManifest, tomb
 			return
 		}
 		yielded++
+	}
+	if yielded == 0 && checkExistenceOnZero {
+		d.yieldEmptyListing(ctx, partition, yield)
 	}
 }
 
@@ -395,8 +521,11 @@ type windowLoad struct {
 
 // loadWindowed loads one listed manifest, skipping a snapshot that an expiry
 // or a removal took after the listing.
-func (d *dataset) loadWindowed(ctx context.Context, m listedManifest, tombstoned map[SnapshotID]struct{}) windowLoad {
-	if _, isTombstoned := tombstoned[m.id]; m.partition != "" && isTombstoned {
+func (d *dataset) loadWindowed(ctx context.Context, partitionFilter string, m listedManifest, tombstoned map[SnapshotID]struct{}) windowLoad {
+	if m.fromRef && !history.IsGeneratedID(m.id) {
+		return windowLoad{err: fmt.Errorf("lode: reference %s names invalid snapshot ID %q: %w", m.sourcePath, m.id, ErrManifestInvalid)}
+	}
+	if _, isTombstoned := tombstoned[m.id]; !m.fromRef && m.partition != "" && isTombstoned {
 		live, err := newDatasetKind(d.id, d.layout, d.store).NotExpired(ctx, m.id)
 		if err != nil {
 			return windowLoad{err: err}
@@ -405,7 +534,7 @@ func (d *dataset) loadWindowed(ctx context.Context, m listedManifest, tombstoned
 			return windowLoad{skip: true}
 		}
 	}
-	loaded, err := d.loadRef(ctx, m)
+	loaded, err := d.loadRef(ctx, partitionFilter, m)
 	if errors.Is(err, ErrNotFound) {
 		return windowLoad{skip: true}
 	}
@@ -418,10 +547,10 @@ func (d *dataset) loadWindowed(ctx context.Context, m listedManifest, tombstoned
 // A caller that cancels its context receives the context's error at its next
 // advance, in place of a manifest already loaded. Every load has finished when
 // it returns.
-func (d *dataset) yieldPrefetched(ctx context.Context, window []listedManifest, tombstoned map[SnapshotID]struct{}, opts ManifestListOptions, yield func(LoadedManifest, error) bool) {
+func (d *dataset) yieldPrefetched(ctx context.Context, partition string, window []listedManifest, tombstoned map[SnapshotID]struct{}, opts ManifestListOptions, checkExistenceOnZero bool, yield func(LoadedManifest, error) bool) {
 	caller := ctx
 	ctx, cancel := context.WithCancel(ctx)
-	p := &prefetch{d: d, ctx: ctx, tombstoned: tombstoned}
+	p := &prefetch{d: d, ctx: ctx, partitionFilter: partition, tombstoned: tombstoned}
 	defer p.loads.Wait()
 	defer cancel()
 	var pending []chan windowLoad
@@ -436,6 +565,10 @@ func (d *dataset) yieldPrefetched(ctx context.Context, window []listedManifest, 
 			// manifest: a caller that cancelled still receives its error.
 			if err := caller.Err(); err != nil {
 				yield(LoadedManifest{}, err)
+				return
+			}
+			if yielded == 0 && checkExistenceOnZero {
+				d.yieldEmptyListing(caller, partition, yield)
 			}
 			return
 		}
@@ -464,10 +597,11 @@ func (d *dataset) yieldPrefetched(ctx context.Context, window []listedManifest, 
 // prefetch runs the loads of one prefetched listing, which waits for every
 // load before it returns.
 type prefetch struct {
-	d          *dataset
-	ctx        context.Context
-	tombstoned map[SnapshotID]struct{}
-	loads      sync.WaitGroup
+	d               *dataset
+	ctx             context.Context
+	partitionFilter string
+	tombstoned      map[SnapshotID]struct{}
+	loads           sync.WaitGroup
 }
 
 // startLoad starts loading m. The outcome channel holds one value, so the
@@ -485,21 +619,47 @@ func (p *prefetch) startLoad(m listedManifest) chan windowLoad {
 				return
 			}
 		}
-		done <- p.d.loadWindowed(p.ctx, m, p.tombstoned)
+		done <- p.d.loadWindowed(p.ctx, p.partitionFilter, m, p.tombstoned)
 	})
 	return done
 }
 
-func (d *dataset) loadRef(ctx context.Context, m listedManifest) (LoadedManifest, error) {
+func (d *dataset) loadRef(ctx context.Context, partitionFilter string, m listedManifest) (LoadedManifest, error) {
 	manifest, err := d.loadListed(ctx, m)
 	if err != nil {
 		return LoadedManifest{}, err
 	}
-	path, err := listedPartitionPath(m.partition, m.path)
+	source := m.path
+	if m.sourcePath != "" {
+		source = m.sourcePath
+	}
+	partPath, err := listedPartitionPath(m.partition, source)
 	if err != nil {
 		return LoadedManifest{}, err
 	}
-	return LoadedManifest{Ref: ManifestRef{ID: m.id, Partition: path}, Manifest: manifest}, nil
+	if m.fromRef && m.partition != "" && !d.ownsDataInPartition(m.id, manifest, m.partition) {
+		if partitionFilter != "" {
+			return LoadedManifest{}, &validate.ManifestError{
+				Field:   "objects",
+				Message: fmt.Sprintf("snapshot %s has no data object in referenced partition %q", m.id, m.partition),
+			}
+		}
+		fallbackPart := ""
+		if len(manifest.Objects) > 0 {
+			fallbackPart = d.layout.extractPartitionPath(manifest.Objects[0].Path)
+		}
+		partPath, err = listedPartitionPath(fallbackPart, m.path)
+		if err != nil {
+			return LoadedManifest{}, err
+		}
+	}
+	return LoadedManifest{Ref: ManifestRef{ID: m.id, Partition: partPath}, Manifest: manifest}, nil
+}
+
+func (d *dataset) ownsDataInPartition(id SnapshotID, m *Manifest, partition string) bool {
+	return slices.ContainsFunc(m.Objects, func(obj ObjectRef) bool {
+		return d.layout.isObjectOf(d.id, id, dataLeaf, obj.Path) && d.layout.extractPartitionPath(obj.Path) == partition
+	})
 }
 
 func inRefOrder(listed []listedManifest) []listedManifest {
@@ -514,9 +674,11 @@ func inRefOrder(listed []listedManifest) []listedManifest {
 }
 
 type listedManifest struct {
-	id        SnapshotID
-	partition string
-	path      string
+	id         SnapshotID
+	partition  string
+	path       string
+	sourcePath string
+	fromRef    bool
 }
 
 type manifestListing struct {
@@ -525,40 +687,76 @@ type manifestListing struct {
 	any        bool
 }
 
-func (d *dataset) listManifests(ctx context.Context, prefix string) (manifestListing, error) {
+func (d *dataset) listManifests(ctx context.Context, prefix, partitionFilter string) (manifestListing, error) {
 	paths, err := d.store.List(ctx, prefix)
 	if err != nil {
 		return manifestListing{}, err
 	}
-	expFilter, err := d.newExpiryFilter(ctx, paths, prefix)
-	if err != nil {
-		return manifestListing{}, err
-	}
-
-	listing := manifestListing{tombstoned: expFilter.tombstoned}
-	var indexed, canonical []listedManifest
+	var refs, rawLegacyPart, canonical []listedManifest
+	refPairs := make(map[snapPartPair]struct{})
+	anyParsed := false
 	for _, p := range paths {
-		sp, ok := d.layout.manifest(p)
+		sp, ok := d.layout.parse(p)
 		if !ok {
 			continue
 		}
-		skip, err := expFilter.skipSnapshot(ctx, sp.snapshot)
+		if partitionFilter != "" && sp.partition != "" && !withinPartition(sp.partition, partitionFilter) {
+			continue
+		}
+		switch sp.kind {
+		case referenceLeaf:
+			anyParsed = true
+			if sp.snapshot != "" {
+				refs = append(refs, listedManifest{
+					id:         sp.snapshot,
+					partition:  sp.partition,
+					path:       d.layout.manifestPath(d.id, sp.snapshot),
+					sourcePath: p,
+					fromRef:    true,
+				})
+				refPairs[snapPartPair{id: sp.snapshot, part: sp.partition}] = struct{}{}
+			}
+		case manifestLeaf:
+			if !d.layout.supportsPartitions() || sp.partition == "" {
+				anyParsed = true
+				if sp.snapshot != "" {
+					canonical = append(canonical, listedManifest{id: sp.snapshot, partition: sp.partition, path: p})
+				}
+				continue
+			}
+			rawLegacyPart = append(rawLegacyPart, listedManifest{id: sp.snapshot, partition: sp.partition, path: p})
+		}
+	}
+
+	var legacyPart []listedManifest
+	for _, m := range rawLegacyPart {
+		if _, covered := refPairs[snapPartPair{id: m.id, part: m.partition}]; !covered {
+			legacyPart = append(legacyPart, m)
+		}
+	}
+
+	var expFilter expiryFilter
+	if len(legacyPart) > 0 {
+		expFilter, err = d.newExpiryFilter(ctx, paths, prefix)
 		if err != nil {
 			return manifestListing{}, err
+		}
+	}
+
+	listing := manifestListing{tombstoned: expFilter.tombstoned, any: anyParsed}
+	indexed := slices.Clone(refs)
+	for _, m := range legacyPart {
+		skip, skipErr := expFilter.skipSnapshot(ctx, m.id)
+		if skipErr != nil {
+			return manifestListing{}, skipErr
 		}
 		if skip {
 			continue
 		}
 		listing.any = true
-		if sp.snapshot == "" {
-			continue
+		if m.id != "" {
+			indexed = append(indexed, m)
 		}
-		m := listedManifest{id: sp.snapshot, partition: sp.partition, path: p}
-		if d.layout.supportsPartitions() && sp.partition == "" {
-			canonical = append(canonical, m)
-			continue
-		}
-		indexed = append(indexed, m)
 	}
 	sortListed(indexed)
 
@@ -838,6 +1036,12 @@ func validateFormatAndProtocol(m *Manifest) error {
 				Message: fmt.Sprintf("must be empty in format version %s, got %q", m.FormatVersion, m.PublicationProtocol),
 			}
 		}
+		if m.PartitionIndex != "" {
+			return &validate.ManifestError{
+				Field:   "partition_index",
+				Message: fmt.Sprintf("must be empty in format version %s, got %q", m.FormatVersion, m.PartitionIndex),
+			}
+		}
 		return nil
 	case v13FormatVersion:
 		want := PublicationProtocolIndexFirst
@@ -848,6 +1052,12 @@ func validateFormatAndProtocol(m *Manifest) error {
 			return &validate.ManifestError{
 				Field:   "publication_protocol",
 				Message: fmt.Sprintf("got %q, want %q for partitioner %q in format version %s", m.PublicationProtocol, want, m.Partitioner, m.FormatVersion),
+			}
+		}
+		if m.PartitionIndex != "" && (m.Partitioner == string(noopPartitioner) || m.PartitionIndex != PartitionIndexComplete) {
+			return &validate.ManifestError{
+				Field:   "partition_index",
+				Message: fmt.Sprintf("invalid partition_index %q for partitioner %q", m.PartitionIndex, m.Partitioner),
 			}
 		}
 		return nil

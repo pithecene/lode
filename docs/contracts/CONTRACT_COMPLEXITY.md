@@ -105,7 +105,7 @@ Opening a handle or view writes nothing to storage.
 | Operation | Store Calls (warm) | Store Calls (cold) | Memory |
 |-----------|-------------------|--------------------|--------|
 | `Records.Write` (unpartitioned) | 6–7 fixed (`Put` data + `Put` staged + CAS + `Put` manifest + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
-| `Records.Write` (`P` partitions) | `2P + 5` to `2P + 6` (`P` data `Put` + `Put` staged + CAS + `1 + P` manifest `Put` + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
+| `Records.Write` (`P` partitions) | `2P + 5` to `2P + 7` (`P` data `Put` + `P` reference `Put` + `Put` staged + CAS + 1 canonical manifest `Put` + `Get` pointer + `Delete` staged; +1 `index-complete.json` `Put` on initial commit) | scan fallback | O(R + encoded) |
 | `Blobs.Write` | 6–7 fixed | scan fallback | O(payload) |
 | `Blobs.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
 | `Records.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
@@ -137,10 +137,10 @@ A successful CAS adds no ancestry reads.
 |-----------|------|-------------|--------|-----|
 | `Latest` (warm) | Hot | 2 `Get` calls (pointer + manifest) | O(manifest) | O(1) |
 | `Latest` (degraded scan) | Degraded | 1 `List` + 1 `Get` + tombstone checks per scanned candidate | O(N) | O(N) |
-| `Snapshot(id)` | Hot | 2 `Get` calls (1 pointer `Get` and 1 `Exists` for a live canonical anchor) | O(manifest) | O(1) |
-| `Snapshot(id)` fallback | Degraded | 2 `Get` calls + 1 tombstone `Get` + 1 `List` + 1 `Get` | O(N) | O(N) |
+| `Snapshot(id)` | Hot | 2 `Get` calls (1 pointer `Get` and 1 `Exists` for a live canonical anchor; +1 tombstone `Get` on miss when `IndexComplete`, with `0` `List` calls) | O(manifest) | O(1) |
+| `Snapshot(id)` fallback (unmigrated Hive miss) | Degraded | 2 `Get` calls + 1 tombstone `Get` + 1 `List` + 1 `Get` | O(N) | O(N) |
 | `Read(id)` | Hot | snapshot lookup + `F` object reads | O(R_total) | O(R_total) |
-| `Snapshots()` | Cold | 1 `List` + `1 + S` `Get` calls | O(S × manifest) | O(S log S) |
+| `Snapshots()` | Cold | 1 `List` (`segments/` or `snapshots/` only when canonical-all) + `1 + S` `Get` calls | O(S × manifest) | O(S log S) |
 | `OpenObject` | Hot | 1 `Get` | O(1) stream | O(1) |
 | `ReaderAt` | Hot | 1 to open + 1 per `ReadAt` (see [Store Interface](#store-interface) for `SingleProcess`) | O(L) per read plus any reopen cost | O(1) excluding storage calls |
 
@@ -152,9 +152,9 @@ A successful CAS adds no ancestry reads.
 |-----------|------|-------------|--------|
 | `ListDatasets` (with `PrefixLister`) | Cold | 1 `ListPrefixes` + `D` pointer `Get` calls + at most `2D` `Exists` calls (per-dataset `List` only when pointerless or pending) | O(D) |
 | `ListDatasets` (without `PrefixLister`) | Cold | 1 `List` + `D` pointer `Get` calls | O(N) |
-| `ListPartitions` (Hive, fully indexed) | Cold | 1 `List` + 1 pointer `Get` (+1 `expired/` `List` when `Prefix` set) | O(N) |
-| `ListPartitions` (Hive, `C` canonical-only) | Cold | 1 `List` + `1 + C` `Get` calls (+1 `expired/` `List` when `Prefix` set) | O(N + manifest) |
-| `Manifests` (`M` yielded, `S` skipped, `E` = 1 when a failed load ends it, `P` = `Prefetch`) | Cold | 1 `List` + `1 + M + S + E` `Get` calls (+1 `expired/` `List` when `partition` set), plus up to `P` loads past the last manifest a caller takes | O(N + manifest), or O(N + P × manifest) with `P` set |
+| `ListPartitions` (Hive, fully indexed) | Cold | 1 `List` + 1 pointer `Get` (+`Exists` per candidate on `Prefix` `1.3.0` references; +1 `expired/` `List` only when unreferenced legacy partition `manifest.json` keys appear) | O(N) |
+| `ListPartitions` (Hive, `C` canonical-only) | Cold | 1 `List` + `1 + C` `Get` calls (+1 `expired/` `List` only when unreferenced legacy partition `manifest.json` keys appear) | O(N + manifest) |
+| `Manifests` (`M` yielded, `S` skipped, `E` = 1 when a failed load ends it, `P` = `Prefetch`) | Cold | 1 `List` + `1 + M + S + E` `Get` calls (`0` `expired/` `List` calls on `1.3.0` partition `reference` keys; +1 `expired/` `List` only when unreferenced legacy partition `manifest.json` keys appear), plus up to `P` loads past the last manifest a caller takes | O(N + manifest), or O(N + P × manifest) with `P` set |
 | `Root.RemoveDataset` | Cold | 1 `Get` + 1 `CompareAndSwap` + at most 2 `Exists` + 1 `List` + `N` `Delete` calls | O(N) |
 
 - `ListPartitions` derives partition paths directly from listed
@@ -175,7 +175,8 @@ A successful CAS adds no ancestry reads.
 
 | Operation | Path | Store Calls | Memory |
 |-----------|------|-------------|--------|
-| `Expire` (`K` selected) | Cold | 1 `List` + `(K + 1)` pointer checks + `O(K)` manifest/tombstone reads and writes + object/manifest `Delete` calls | O(N + K × manifest) |
+| `Expire` (`IDs` only, canonical-all dataset, `K` selected) | Cold | `(K + 1)` pointer checks + `O(K)` direct manifest/tombstone/object operations (`0` `List` calls) | O(K × manifest) |
+| `Expire` (`Partition` / `Before` or unmigrated Hive, `K` selected) | Cold | 1 `List` + `(K + 1)` pointer checks + `O(K)` manifest/tombstone reads and writes + object/manifest `Delete` calls | O(N + K × manifest) |
 | `Expire` with `DryRun` (`K` selected) | Cold | 1 `List` + 1 pointer check + `O(K)` manifest/tombstone reads | O(N + K × manifest) |
 | `Sweep` (`T` tombstones, `D_del` deleted) | Cold | 2 `List` + 1 pointer `Get` + `T` tombstone `Get` + settling/orphan/reindex checks + `D_del` `Delete` calls | O(N + Σ tombstone inventories + 1 snapshot's manifests) |
 | `Snapshot(id)` / `Read(id)` on expired ID | Hot miss | +1 `Get` (tombstone) | O(1) |

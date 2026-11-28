@@ -32,12 +32,17 @@ type settings struct {
 }
 
 func (d *writer) settings() settings {
+	protocol := PublicationProtocolCanonical
+	if d.layout.supportsPartitions() {
+		protocol = PublicationProtocolIndexFirst
+	}
 	s := settings{
 		codec:            d.codec.name,
 		codecDescription: d.codec.description,
 		compressor:       d.writes.compressor.Name(),
 		partitioning:     d.layout.partitioning(),
 		flat:             d.layout.isFlat(),
+		protocol:         protocol,
 	}
 	if d.writes.checksum != nil {
 		s.checksum = d.writes.checksum.Name()
@@ -50,6 +55,7 @@ func (s settings) record(m *Manifest) {
 	m.Compressor, m.ChecksumAlgorithm = s.compressor, s.checksum
 	m.Partitioner, m.PartitionKeys = string(s.partitioning.name), slices.Clone(s.partitioning.keys)
 	m.Flat = s.flat
+	m.PublicationProtocol = s.protocol
 }
 
 func recordedSettings(m *Manifest, flat bool) (settings, error) {

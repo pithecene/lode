@@ -463,9 +463,9 @@ func TestView_ListPartitions_SingleManifestLoad(t *testing.T) {
 		t.Errorf("indexed ListPartitions issued %d manifest Gets, want 0", gets)
 	}
 
-	// Delete the second snapshot's partition index copy; ListPartitions falls
+	// Delete the second snapshot's partition reference; ListPartitions falls
 	// back to loading only that one snapshot's canonical manifest.
-	if err := inner.Delete(t.Context(), "datasets/test-ds/partitions/day=2024-01-16/segments/"+string(snap2.ID)+"/manifest.json"); err != nil {
+	if err := inner.Delete(t.Context(), "datasets/test-ds/partitions/day=2024-01-16/segments/"+string(snap2.ID)+"/reference"); err != nil {
 		t.Fatal(err)
 	}
 	fs.Reset()

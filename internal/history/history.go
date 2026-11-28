@@ -94,6 +94,15 @@ type Kind[ID ~string, M any] interface {
 	NotExpired(ctx context.Context, id ID) (bool, error)
 }
 
+// CanonicalKind is optionally implemented by a Kind that knows when every
+// committed snapshot of its container has a canonical manifest at ManifestPath,
+// eliminating full-container fallback listings on canonical misses and scoping
+// full snapshot enumerations to the canonical directory.
+type CanonicalKind interface {
+	HasCanonicalAll(ctx context.Context) (bool, error)
+	CanonicalSnapshotsPrefix(ctx context.Context) (string, bool, error)
+}
+
 // Stager is implemented by a Kind whose commits must be loadable while
 // pending: a Volume merges its parent's blocks, and a dataset's writer
 // checks its settings against the head's manifest. For each commit that
@@ -384,7 +393,17 @@ func (h *History[ID, M]) Snapshot(ctx context.Context, id ID) (*Snapshot[ID, M],
 // and CONTRACT_COMPLEXITY bounds degraded Latest/Snapshot at O(N) in listed
 // keys. Snapshots orders the entries itself, within its own S log S bound.
 func (h *History[ID, M]) manifests(ctx context.Context) ([]manifestEntry[ID], error) {
-	paths, err := h.store.List(ctx, h.kind.SnapshotsPrefix())
+	prefix := h.kind.SnapshotsPrefix()
+	if ck, ok := h.kind.(CanonicalKind); ok {
+		cPrefix, useCanonical, err := ck.CanonicalSnapshotsPrefix(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list snapshots: %w", err)
+		}
+		if useCanonical {
+			prefix = cPrefix
+		}
+	}
+	paths, err := h.store.List(ctx, prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list snapshots: %w", err)
 	}
@@ -715,6 +734,12 @@ func (h *History[ID, M]) hasManifest(ctx context.Context, id ID) (bool, error) {
 	exists, err := h.store.Exists(ctx, h.kind.ManifestPath(id))
 	if err != nil || exists {
 		return exists, err
+	}
+	if ck, ok := h.kind.(CanonicalKind); ok {
+		canonicalAll, ckErr := ck.HasCanonicalAll(ctx)
+		if ckErr != nil || canonicalAll {
+			return false, ckErr
+		}
 	}
 	entries, err := h.manifests(ctx)
 	if err != nil {

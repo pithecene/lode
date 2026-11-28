@@ -75,18 +75,31 @@ commits, and `StageWriteAt` persists a volume's blocks before the caller
 invokes `Commit`. A failure while persisting data precedes the commit and
 leaves the head unchanged.
 
-The commit itself resolves its parent, advances the `latest` pointer with
-`CompareAndSwap`, and then persists its canonical manifest followed by its
-partition manifests (when partitioned), one at a time. The commit is complete
-once the writer persists its canonical manifest, from which point `Latest`
-and `Snapshot` return the snapshot. Partition manifests are an index of the
-canonical manifest: a writer that terminates before persisting all of them
-leaves a committed snapshot with an incomplete partition index, which
-unfiltered listings still report through its canonical manifest
-([`CONTRACT_READ_API.md`](CONTRACT_READ_API.md) §Listing Order and Cursors)
-and `Sweep` later reindexes ([`CONTRACT_RETENTION.md`](CONTRACT_RETENTION.md)
-§Unreferenced-Object Sweep). A pre-canonical legacy Hive snapshot has
-partition manifests only and is committed when any of them exists.
+The commit itself resolves its parent (completing any staged pending parent first),
+stages partition references on Hive `index-first-v1` datasets at
+`<dataset dir>/partitions/<k=v>.../segments/<snapshot_id>/reference`, stages its
+attempt manifest at `<dataset dir>/staged/<snapshot_id>/<attempt>.json`,
+advances the `latest` pointer with `CompareAndSwap`, and then persists its
+canonical manifest (followed on the initial commit of a `1.3.0` Hive dataset by
+`<dataset dir>/index-complete.json`) before deleting its staged attempt copies.
+The commit is complete once the writer persists its canonical manifest, from
+which point `Latest`, `Snapshot`, and partition-filtered `Manifests` return the
+snapshot. Under `index-first-v1` (`1.3.0`+), partition references are persisted
+before `CompareAndSwap` and validated against the canonical manifest on read, so
+every committed snapshot is immediately discoverable in all touched partitions
+without post-CAS index writes. Pre-`1.3.0` Hive commits persisted duplicate
+partition `manifest.json` copies after the canonical manifest; those copies
+remain readable, unfiltered listings still report an unindexed legacy snapshot
+through its canonical manifest
+([`CONTRACT_READ_API.md`](CONTRACT_READ_API.md) §Dataset, Partition, and Manifest Listing),
+and `Sweep` or `maintain.MigrateIndexFirst` repairs missing partition entries
+([`CONTRACT_RETENTION.md`](CONTRACT_RETENTION.md) §Unreferenced-Object Sweep).
+A pre-canonical legacy Hive snapshot has partition manifests only and is
+committed when any of them exists. If a writer commit attempt exceeds the
+15-minute commit-age ceiling from its generated `SnapshotID` instant or observes
+an orphan-commit fence at `<dataset dir>/aborted/<snapshot_id>.json`, it aborts
+before advancing `latest` (or deletes its canonical manifest on post-publish
+reconciliation if fenced).
 
 Between the pointer update and the canonical manifest write, the commit is
 *pending*: the pointer names a snapshot that has no canonical manifest. A
@@ -163,7 +176,7 @@ its persisted data objects.
 ## Manifest Requirements
 
 Manifests MUST be **self-describing** and **persisted**. Current writers emit
-schema `"lode-manifest"` at `format_version` `"1.2.0"`.
+schema `"lode-manifest"` at `format_version` `"1.3.0"`.
 
 Required fields:
 - `schema_name` (MUST equal `"lode-manifest"`, else `ErrManifestInvalid`) and
@@ -183,6 +196,10 @@ Optional and conditional fields:
 - `publication_protocol` (MUST be empty in formats `"1.0.0"`–`"1.2.0"`, and in
   format `"1.3.0"` MUST equal `"canonical-v1"` when `partitioner == "noop"` and
   `"index-first-v1"` when `partitioner == "hive"`, else `ErrManifestInvalid`)
+- `partition_index` (MUST be empty in formats `"1.0.0"`–`"1.2.0"`; in format
+  `"1.3.0"` MUST be empty or `"complete"`, and `"complete"` requires
+  `partitioner == "hive"`, else `ErrManifestInvalid`; new `1.3.0` Hive datasets
+  record `"complete"` from their initial commit)
 - `parent_snapshot_id` (omitted on the first snapshot)
 - `min_timestamp` and `max_timestamp` (present when records implement
   `Timestamped`, omitted otherwise)

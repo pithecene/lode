@@ -165,18 +165,20 @@ func TestWithAnchor_ReportsAnAbsentOrExpiredSnapshot(t *testing.T) {
 func TestWithAnchor_FindsASnapshotWithoutACanonicalManifest(t *testing.T) {
 	t.Parallel()
 	f := newAnchorFixture(t, WithLayout(Hive("k")))
-	keys, err := f.store.List(t.Context(), "datasets/ds/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical := slices.IndexFunc(keys, func(k string) bool {
-		return strings.HasPrefix(k, "datasets/ds/segments/"+string(f.older.ID)+"/")
-	})
-	if canonical < 0 {
-		t.Fatalf("no canonical manifest of %s among %v", f.older.ID, keys)
-	}
-	if err := f.store.Delete(t.Context(), keys[canonical]); err != nil {
-		t.Fatal(err)
+	canonicalKey := "datasets/ds/segments/" + string(f.older.ID) + "/manifest.json"
+	m := readManifest(t, f.store, canonicalKey)
+	m.FormatVersion = "1.2.0"
+	m.PublicationProtocol = ""
+	m.PartitionIndex = ""
+	writeManifestAt(t, f.store, "datasets/ds/partitions/k=a/segments/"+string(f.older.ID)+"/manifest.json", m)
+	for _, del := range []string{
+		canonicalKey,
+		"datasets/ds/partitions/k=a/segments/" + string(f.older.ID) + "/reference",
+		"datasets/ds/index-complete.json",
+	} {
+		if err := f.store.Delete(t.Context(), del); err != nil {
+			t.Fatal(err)
+		}
 	}
 	view, _, err := f.open(t, WithAnchor(f.older.ID))
 	if err != nil {
@@ -245,7 +247,7 @@ func (f anchorFixture) partitionManifests(t *testing.T, id SnapshotID) map[strin
 	}
 	out := map[string][]byte{}
 	for _, k := range keys {
-		if strings.Contains(k, string(id)) && strings.HasSuffix(k, "manifest.json") {
+		if strings.Contains(k, string(id)) && (strings.HasSuffix(k, "/manifest.json") || strings.HasSuffix(k, "/reference")) {
 			rc, err := f.store.Get(t.Context(), k)
 			if err != nil {
 				t.Fatal(err)

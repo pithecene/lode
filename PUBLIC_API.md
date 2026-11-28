@@ -112,7 +112,8 @@ Without root options, Lode uses fixed internal path segments:
 ```
 datasets/<id>/snapshots/<snapshot>/manifest.json
 datasets/<id>/snapshots/<snapshot>/data/<file>
-datasets/<id>/partitions/<k=v>.../segments/<snapshot>/...   (Hive)
+datasets/<id>/segments/<snapshot>/manifest.json            (Hive canonical)
+datasets/<id>/partitions/<k=v>.../segments/<snapshot>/...  (Hive reference and data)
 datasets/<id>/latest
 ```
 
@@ -138,7 +139,7 @@ store reads across all handles and views opened from the root (default: `128`).
 
 `Root.Records[T](ctx, id, codec, opts...) (*Records[T], error)` opens a
 dataset of records of type `T`, inferred from `codec`. `*Records[T]` provides
-reading (`ID`, `Latest`, `Snapshot`, `Snapshots`, `Read`, `ListPartitions`,
+reading (`ID`, `IndexComplete`, `Latest`, `Snapshot`, `Snapshots`, `Read`, `ListPartitions`,
 `Manifests`, `OpenObject`, `OpenDecompressed`, `ReaderAt`), writing (`Write`, `StreamWrite`), and
 retention (`Expire`, `Sweep`).
 
@@ -383,9 +384,13 @@ as an incomplete read. An absent inventory path returns `ErrInvalidArgument`.
 - `DatasetID` and `SnapshotID`: dataset and snapshot identifiers
 - `Snapshot`: committed dataset snapshot, embedding `*Manifest`
 - `Manifest`: self-describing snapshot record (`Objects []ObjectRef`,
-  `Metadata`, `RowCount`, `PublicationProtocol`, settings, and lineage), with
-  protocol constants `PublicationProtocolCanonical` (`"canonical-v1"`) and
-  `PublicationProtocolIndexFirst` (`"index-first-v1"`)
+  `Metadata`, `RowCount`, `PublicationProtocol`, `PartitionIndex`, settings,
+  and lineage), with protocol constants `PublicationProtocolCanonical`
+  (`"canonical-v1"`), `PublicationProtocolIndexFirst` (`"index-first-v1"`), and
+  index-completeness constant `PartitionIndexComplete` (`"complete"`). Handles
+  and views report `IndexComplete(ctx) (bool, error)` (`true` on unpartitioned
+  datasets and on Hive datasets whose partition reference index covers all
+  committed history)
 - `ObjectRef`: persisted data object reference (`Path`, `SizeBytes`,
   `Checksum`, and optional `*ObjectStats`), accepted directly by `OpenObject`
   and `ReaderAt`
@@ -400,8 +405,10 @@ as an incomplete read. An absent inventory path returns `ErrInvalidArgument`.
   committed snapshots, and `ErrNotPartitioned` on unpartitioned layouts)
 - `DatasetListOptions`, `PartitionListOptions`, and `ManifestListOptions`:
   pagination (`Limit`, `StartAfter`) and prefix options for `ListDatasets`,
-  `ListPartitions`, and `Manifests`, and `ManifestListOptions.Prefetch`,
-  the bound on manifests that `Manifests` loads ahead, concurrently
+  `ListPartitions`, and `Manifests`, `ManifestListOptions.Prefetch` (the bound
+  on manifests that `Manifests` loads ahead, concurrently), and
+  `ManifestListOptions.RequireComplete` (which yields `ErrIndexIncomplete` on a
+  partition-filtered listing when `IndexComplete` is `false`)
 
 **Codec extension interfaces:**
 - `Codec[T]`, `StreamingCodec[T]`, `StreamEncoder[T]`: batch and streaming
@@ -796,6 +803,7 @@ if errors.Is(err, lode.ErrNoSnapshots) {
 | `ErrInvalidArgument` | Rejected caller argument (`nil` factory, option, codec, reader, or iterator; invalid ID; non-object metadata; non-positive `WithMaxConcurrency` or `Sweep` grace; out-of-range retry option) | Roots, handles, `volume` |
 | `ErrDatasetsNotModeled` | `ListDatasets` called on a root configured with `WithFlatPaths()` | `Root.ListDatasets`, `ReadRoot.ListDatasets` |
 | `ErrNotPartitioned` | Partition filter, prefix, or partition expiry requested on an unpartitioned dataset | `Manifests`, `ListPartitions`, `Expire` |
+| `ErrIndexIncomplete` | Partition-filtered `Manifests` with `RequireComplete` called on a Hive dataset whose partition index is incomplete | `Manifests` |
 | `ErrManifestInvalid` | Persisted manifest failed structural or scope validation | Views, handles, `volume` |
 | `ErrChecksumMismatch` | Stored object bytes did not match the manifest's recorded checksum (or digest was missing) | `Read` on handles and views |
 | `ErrCodecNotStreamable` | `Records.StreamWrite` called with a codec that does not implement `StreamingCodec` | `Records.StreamWrite` |

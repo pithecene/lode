@@ -230,11 +230,11 @@ func TestAudit_AdvancePostPublicationFence_DatasetAndHive(t *testing.T) {
 		})
 	}
 
-	t.Run("hive dataset write paused before partition manifest", func(t *testing.T) {
+	t.Run("hive dataset write paused before canonical manifest", func(t *testing.T) {
 		h := openGatedHarness(t, lode.WithLayout(lode.Hive("run_id")))
-		putErr := errors.New("partition manifest Put response lost")
+		putErr := errors.New("canonical manifest Put response lost")
 		entered, release := pauseFirstPut(t, h.gs, func(key string) bool {
-			return strings.Contains(key, "/partitions/run_id=a/segments/") && strings.HasSuffix(key, "/manifest.json")
+			return strings.HasPrefix(key, "datasets/events/segments/") && strings.HasSuffix(key, "/manifest.json")
 		}, func() error { return putErr })
 
 		writeErrCh := make(chan error, 1)
@@ -246,17 +246,18 @@ func TestAudit_AdvancePostPublicationFence_DatasetAndHive(t *testing.T) {
 			})
 
 			<-entered
+			fenceFirstRemoval(t, h)
 			err := finishRemovalAndAwaitWrite(t, h, release, writeErrCh)
 			assertRemovedPublicationError(t, err, putErr)
 			wg.Wait()
 		})
 	})
 
-	t.Run("sweep reindex cleans up late partition manifest after removal", func(t *testing.T) {
+	t.Run("sweep reindex cleans up late partition reference after removal", func(t *testing.T) {
 		h := openGatedHarness(t, lode.WithLayout(lode.Hive("run_id")))
 		snap := mustWriteDoc(t, h.ds, lode.D{"run_id": "a", "n": 1})
 		testutil.AwaitClockPast(t, string(snap.ID))
-		partManifest := "datasets/events/partitions/run_id=a/segments/" + string(snap.ID) + "/manifest.json"
+		partManifest := "datasets/events/partitions/run_id=a/segments/" + string(snap.ID) + "/reference"
 		if err := h.mem.Delete(t.Context(), partManifest); err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +323,7 @@ func TestAudit_SweepReportsRetainedCopyAfterPutError(t *testing.T) {
 			h := openGatedHarness(t, lode.WithLayout(lode.Hive("run_id")))
 			snap := mustWriteDoc(t, h.ds, lode.D{"run_id": "a", "k": "v"})
 			testutil.AwaitClockPast(t, string(snap.ID))
-			partManifest := "datasets/events/partitions/run_id=a/segments/" + string(snap.ID) + "/manifest.json"
+			partManifest := "datasets/events/partitions/run_id=a/segments/" + string(snap.ID) + "/reference"
 			if err := h.mem.Delete(ctx, partManifest); err != nil {
 				t.Fatal(err)
 			}
@@ -597,13 +598,49 @@ func TestAudit_InterruptedExpiry_ConsistentAcrossReadAndListingAPIs(t *testing.T
 	expiringSnap := mustWriteDoc(t, h.ds, lode.D{"run_id": "expiring", "v": 3})
 	liveHead := mustWriteDoc(t, h.ds, lode.D{"run_id": "live", "v": 4})
 
-	if err := h.mem.Delete(ctx, "datasets/events/segments/"+string(legacySnap.ID)+"/manifest.json"); err != nil {
+	// Convert legacySnap into a genuine pre-canonical 1.2.0 Hive snapshot on an unmigrated dataset.
+	legacyCanonical := "datasets/events/segments/" + string(legacySnap.ID) + "/manifest.json"
+	legacyCopy := *legacySnap.Manifest
+	legacyCopy.FormatVersion = "1.2.0"
+	legacyCopy.PublicationProtocol = ""
+	legacyCopy.PartitionIndex = ""
+	legacyJSON, err := json.Marshal(&legacyCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mem.Put(ctx, "datasets/events/partitions/run_id=legacy/segments/"+string(legacySnap.ID)+"/manifest.json", bytes.NewReader(legacyJSON)); err != nil {
+		t.Fatal(err)
+	}
+	for _, del := range []string{
+		legacyCanonical,
+		"datasets/events/partitions/run_id=legacy/segments/" + string(legacySnap.ID) + "/reference",
+		"datasets/events/index-complete.json",
+	} {
+		if err := h.mem.Delete(ctx, del); err != nil {
+			t.Fatal(err)
+		}
+	}
+	headManifestPath := "datasets/events/segments/" + string(liveHead.ID) + "/manifest.json"
+	headCopy := *liveHead.Manifest
+	headCopy.PartitionIndex = ""
+	headJSON, err := json.Marshal(&headCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mem.Delete(ctx, headManifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mem.Put(ctx, headManifestPath, bytes.NewReader(headJSON)); err != nil {
+		t.Fatal(err)
+	}
+	h.ds, err = h.root.Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("run_id")))
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	errStopPartDelete := errors.New("stop before partition manifest delete")
+	errStopPartDelete := errors.New("stop before partition reference delete")
 	h.gs.setOnDelete(func(_ context.Context, key string) error {
-		if strings.Contains(key, "partitions/run_id=gone/segments/") && strings.HasSuffix(key, "/manifest.json") {
+		if strings.Contains(key, "partitions/run_id=gone/segments/") && strings.HasSuffix(key, "/reference") {
 			return errStopPartDelete
 		}
 		return nil

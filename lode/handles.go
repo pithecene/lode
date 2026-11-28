@@ -322,6 +322,7 @@ func (r *ReadRoot) openView(ctx context.Context, id DatasetID, opts []ViewOption
 		return nil, err
 	}
 	d := newDataset(id, r.store, newPathLayout(r.flat, cfg.partitioning(opened)), r.sem)
+	d.readOnly = true
 	if err := d.checkExpectedLayout(ctx, cfg.layout, opened.Manifest, recorded); err != nil {
 		return nil, err
 	}
@@ -369,6 +370,9 @@ func resolveAnchor(ctx context.Context, store Store, id DatasetID, cores viewCor
 	opened, err := anchor.resolve(ctx, cores)
 	if !isAbsence(err) {
 		return opened, err
+	}
+	if _, anchored := anchor.(snapshotAnchor); anchored && allCanonicalCandidates(ctx, cores.search) {
+		return nil, err
 	}
 	layouts := make([]*pathLayout, 0, len(cores.search))
 	for _, c := range cores.search {

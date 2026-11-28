@@ -118,6 +118,7 @@ ListDatasets(ctx context.Context, opts DatasetListOptions) ([]DatasetID, error)
 
 // On *RecordView[T], *Records[T], *BlobView, and *Blobs:
 ID() DatasetID
+IndexComplete(ctx context.Context) (bool, error)
 Latest(ctx context.Context) (*Snapshot, error)
 Snapshot(ctx context.Context, id SnapshotID) (*Snapshot, error)
 Snapshots(ctx context.Context) ([]*Snapshot, error)
@@ -214,11 +215,15 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
 - `ListPartitions` returns `[]PartitionPath` sorted lexicographically by
   `PartitionPath.String()` before applying `StartAfter` and `Limit`.
 - On Hive layouts, `ListPartitions` MUST extract partition paths directly
-  from listed partition-manifest keys (`0` manifest `Get` calls when every committed
-  snapshot has its partition manifests). Only canonical-only snapshots (whose
-  canonical manifest is listed without any partition manifest for that
-  snapshot ID) load their canonical manifest to extract partitions from
-  `Manifest.Objects`.
+  from listed partition `reference` (`1.3.0`+) and legacy partition
+  `manifest.json` keys (`0` manifest `Get` calls when every committed snapshot
+  has its partition index entries, and `0` `expired/` `List` calls when no
+  unreferenced legacy partition `manifest.json` keys appear). Partition
+  `reference` keys are confirmed against committed canonical manifests via the
+  listed `segments/` keys on unfiltered calls or via `Exists` on the canonical
+  manifest when `Prefix` is set. Only canonical-only snapshots (whose canonical
+  manifest is listed without any partition entry for that snapshot ID) load
+  their canonical manifest to extract partitions from `Manifest.Objects`.
 - On unpartitioned layouts, `ListPartitions` with an empty `Prefix` returns
   an empty slice once at least one manifest exists (or `ErrNotFound` when no
   manifests exist, and `ErrRemoved` when fenced); with a non-empty `Prefix`,
@@ -234,10 +239,15 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
 
 - `Manifests(ctx, partition, opts)` returns an `iter.Seq2[LoadedManifest,
   error]` ordered lexicographically by `(Partition, ID)`.
-- When a Hive snapshot has multiple partition manifests in the listed scope,
-  `Manifests` deduplicates by `SnapshotID`, assigning the snapshot to its
-  lexicographically smallest listed partition path; canonical-only Hive
-  snapshots appear under the empty `PartitionPath{}`.
+- When a Hive snapshot has multiple partition entries (`reference` or legacy
+  `manifest.json`) in the listed scope, `Manifests` deduplicates by `SnapshotID`,
+  assigning the snapshot to its lexicographically smallest listed partition path;
+  canonical-only Hive snapshots appear under the empty `PartitionPath{}`. For
+  partition `reference` keys (`1.3.0`+), `Manifests` loads the canonical manifest
+  at `segments/<id>/manifest.json` directly (`ErrNotFound` is skipped without
+  listing `expired/` when uncommitted or expired) and verifies bidirectional
+  partition ownership: at least one `ObjectRef.Path` in the canonical manifest
+  MUST lie inside the referencing leaf partition (`ErrManifestInvalid` otherwise).
 - With `opts.Prefetch` zero or less, `Manifests` MUST load and validate each
   manifest lazily as the caller advances the iterator. It MUST NOT issue
   `Get` calls for manifests preceding `opts.StartAfter` or beyond
@@ -259,6 +269,10 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
   MUST yield `ErrNotPartitioned` and stop. On a Hive dataset, `partition` MAY
   name either a full leaf partition or a partial-segment Hive subtree prefix
   (`1..K` segments), scoping enumeration to that partition subtree.
+- When `opts.RequireComplete` is `true` on a partition-filtered listing
+  (`partition` is non-empty) of a Hive dataset whose partition index is not
+  complete (`IndexComplete(ctx)` is `false`), `Manifests` checks the removal fence and dataset
+  existence and then yields `ErrIndexIncomplete` and stops.
 - When `Manifests` finds no matching manifests:
   - In an unfiltered listing (`partition` is zero), `Manifests` yields
     `ErrRemoved` if fenced with `lode:removed`, or `ErrNotFound` otherwise, and
@@ -269,9 +283,12 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
     alone MUST NOT establish dataset existence), and yields zero items without
     error when the dataset has at least one committed snapshot.
 
-A partition-filtered listing can omit a committed snapshot whose partition
-index is incomplete. Consumers that need a complete inventory must reconcile
-against unfiltered snapshots.
+On an index-complete Hive dataset (`1.3.0` from genesis or migrated via
+`maintain.MigrateIndexFirst`), partition-filtered `Manifests` is complete for all
+committed history without unfiltered reconciliation. On an unmigrated pre-`1.3.0`
+Hive dataset (`IndexComplete(ctx)` is `false`), a partition-filtered listing without
+`RequireComplete` can omit a committed snapshot whose legacy partition copy is
+missing.
 
 ### Cursors vs Commit Order
 

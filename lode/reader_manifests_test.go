@@ -79,7 +79,7 @@ var manifestFixtures = []manifestFixture{
 	{"hive, a snapshot whose partition copies are missing", func(t *testing.T, store Store) *Records[D] {
 		ds := openHive(t, store)
 		ids := writeEach(t, ds, D{"day": "a"}, D{"day": "b"})
-		if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day=b/segments/"+string(ids[1])+"/manifest.json"); err != nil {
+		if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day=b/segments/"+string(ids[1])+"/reference"); err != nil {
 			t.Fatal(err)
 		}
 		return ds
@@ -269,7 +269,7 @@ func TestManifests_StopsAtAnInvalidManifest(t *testing.T) {
 	// Snapshot IDs order the listing, and two writes can share a clock tick,
 	// so the first listed is the smallest ID, not the first written.
 	slices.Sort(ids)
-	bad := "datasets/test-ds/partitions/day=a/segments/" + string(ids[0]) + "/manifest.json"
+	bad := "datasets/test-ds/segments/" + string(ids[0]) + "/manifest.json"
 	if err := store.Delete(t.Context(), bad); err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestManifests_RemovalBetweenListingAndUse(t *testing.T) {
 			// The second snapshot goes once the first is yielded, after the
 			// listing that found it.
 			if len(seen) == 1 {
-				if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day=a/segments/"+string(ids[1])+"/manifest.json"); err != nil {
+				if err := store.Delete(t.Context(), "datasets/test-ds/segments/"+string(ids[1])+"/manifest.json"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -346,7 +346,7 @@ func TestManifests_ValidatesOnlyTheWindow(t *testing.T) {
 	ds := openHive(t, store)
 	ids := writeEach(t, ds, D{"day": "a"}, D{"day": "a"})
 	slices.Sort(ids)
-	bad := "datasets/test-ds/partitions/day=a/segments/" + string(ids[1]) + "/manifest.json"
+	bad := "datasets/test-ds/segments/" + string(ids[1]) + "/manifest.json"
 	if err := store.Delete(t.Context(), bad); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func prefetchFixture(t *testing.T, store Store, n int) []SnapshotID {
 }
 
 func manifestKey(id SnapshotID) string {
-	return "datasets/test-ds/partitions/day=a/segments/" + string(id) + "/manifest.json"
+	return "datasets/test-ds/segments/" + string(id) + "/manifest.json"
 }
 
 // fetchedIDs is the snapshots whose manifests a store's Get calls named, in
@@ -477,11 +477,12 @@ func TestManifests_PrefetchEndsEveryLoadBeforeReturning(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			held := &holdStore{Store: mem, held: manifestKey(ids[2]), returned: make(chan struct{})}
+			held := &holdStore{Store: mem, returned: make(chan struct{})}
 			view, err := Open(Use(held)).Records(t.Context(), "test-ds", JSONL[D](), hive("day"))
 			if err != nil {
 				t.Fatal(err)
 			}
+			held.held = manifestKey(ids[2])
 			var steps []string
 			for _, err := range view.Manifests(t.Context(), partitionPath(t, "day=a"), ManifestListOptions{Prefetch: 3}) {
 				if err != nil {
@@ -514,7 +515,7 @@ type gateStore struct {
 }
 
 func (g *gateStore) Get(ctx context.Context, path string) (io.ReadCloser, error) {
-	if g.release != nil && strings.Contains(path, "/partitions/") && strings.HasSuffix(path, "/manifest.json") {
+	if g.release != nil && strings.Contains(path, "/segments/") && strings.HasSuffix(path, "/manifest.json") {
 		g.entered.Add(1)
 		<-g.release
 	}
@@ -760,6 +761,22 @@ func TestManifests_PrefetchRechecksATombstonedSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			canonical := "datasets/test-ds/segments/" + string(expiring.ID) + "/manifest.json"
+			// Replace expiring's 1.3.0 reference with a legacy partition manifest copy so
+			// Manifests exercises the tombstone canonical-existence recheck path.
+			legacyCopy := *expiring.Manifest
+			legacyCopy.FormatVersion = "1.2.0"
+			legacyCopy.PublicationProtocol = ""
+			legacyCopy.PartitionIndex = ""
+			legacyJSON, err := json.Marshal(&legacyCopy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Put(t.Context(), "datasets/test-ds/partitions/day=a/segments/"+string(expiring.ID)+"/manifest.json", bytes.NewReader(legacyJSON)); err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Delete(t.Context(), "datasets/test-ds/partitions/day=a/segments/"+string(expiring.ID)+"/reference"); err != nil {
+				t.Fatal(err)
+			}
 			view, err := Open(Use(&recheckStore{Store: mem, path: canonical, fail: tc.fail})).Records(t.Context(), "test-ds", JSONL[D](), hive("day"))
 			if err != nil {
 				t.Fatal(err)

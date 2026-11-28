@@ -56,6 +56,10 @@ const (
 	// PublicationProtocolIndexFirst identifies pre-CAS partition-reference
 	// publication on partitioned datasets in format version 1.3.0 and later.
 	PublicationProtocolIndexFirst = "index-first-v1"
+
+	// PartitionIndexComplete records that every committed snapshot in a Hive
+	// dataset has complete pre-CAS partition references and a canonical manifest.
+	PartitionIndexComplete = "complete"
 )
 
 // Manifest describes the complete contents of a snapshot.
@@ -66,13 +70,18 @@ type Manifest struct {
 	// SchemaName identifies the manifest schema (e.g., "lode-manifest").
 	SchemaName string `json:"schema_name"`
 
-	// FormatVersion identifies the manifest schema version ("1.2.0").
+	// FormatVersion identifies the manifest schema version ("1.3.0").
 	FormatVersion string `json:"format_version"`
 
 	// PublicationProtocol identifies the transactional publication protocol
 	// ("canonical-v1" or "index-first-v1" from format 1.3.0; omitted on
 	// pre-1.3.0 manifests).
 	PublicationProtocol string `json:"publication_protocol,omitempty"`
+
+	// PartitionIndex records dataset-wide partition-index completeness
+	// ("complete" when every committed snapshot in the dataset has complete
+	// pre-CAS partition references; omitted otherwise).
+	PartitionIndex string `json:"partition_index,omitempty"`
 
 	// DatasetID identifies the dataset this manifest belongs to.
 	DatasetID DatasetID `json:"dataset_id"`
@@ -584,6 +593,11 @@ var (
 
 	// ErrReadOnly indicates a write attempted through a read-only store.
 	ErrReadOnly = errors.New("read-only store")
+
+	// ErrIndexIncomplete indicates selective partition enumeration with
+	// RequireComplete was requested on a Hive dataset whose historical
+	// snapshots do not yet have complete partition references.
+	ErrIndexIncomplete = errors.New("partition index is incomplete")
 )
 
 type errNotFound struct{}
@@ -666,6 +680,12 @@ type ManifestListOptions struct {
 	// With Prefetch above zero, a caller that cancels receives the context's
 	// error at its next advance, where a lazy listing may simply end.
 	Prefetch int
+
+	// RequireComplete requires a partition-filtered Manifests call (non-zero
+	// partition) to hold dataset-wide partition-index completeness, yielding
+	// ErrIndexIncomplete when historical snapshots lack complete pre-CAS
+	// partition references.
+	RequireComplete bool
 }
 
 // ErrDatasetsNotModeled indicates that flat paths place datasets at the store
