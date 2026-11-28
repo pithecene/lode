@@ -718,15 +718,15 @@ func assertExpirySurfaceParity(
 	if err != nil {
 		t.Fatal(err)
 	}
-	var goneErr error
+	var goneCount int
 	for _, err := range r.manifests(ctx, gonePart, lode.ManifestListOptions{}) {
 		if err != nil {
-			goneErr = err
-			break
+			t.Fatalf("%s Manifests(run_id=gone): %v, want empty iteration", name, err)
 		}
+		goneCount++
 	}
-	if !errors.Is(goneErr, lode.ErrNotFound) {
-		t.Fatalf("%s Manifests(run_id=gone) = %v, want ErrNotFound", name, goneErr)
+	if goneCount != 0 {
+		t.Fatalf("%s Manifests(run_id=gone) yielded %d items, want 0", name, goneCount)
 	}
 }
 

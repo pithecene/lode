@@ -18,10 +18,10 @@ import (
 // in-memory store varies it by a few bytes. The Read ceiling allows 2 more than
 // the measured 61 for a decoder cache collision (docs/BENCHMARKS.md).
 var allocGates = []testutil.AllocGate{
-	{Name: "Write of three records", Allocs: 53, Bytes: 6656, Setup: gateWrite},
-	{Name: "Read of three records", Allocs: 63, Bytes: 10368, Setup: gateRead},
-	{Name: "Blob StreamWrite of one kibibyte", Allocs: 31, Bytes: 7232, Setup: gateStreamWrite},
-	{Name: "Record StreamWrite of three records", Allocs: 63, Bytes: 7296, Setup: gateStreamWriteRecords},
+	{Name: "Write of three records", Allocs: 66, Bytes: 6976, Setup: gateWrite},
+	{Name: "Read of three records", Allocs: 67, Bytes: 10368, Setup: gateRead},
+	{Name: "Blob StreamWrite of one kibibyte", Allocs: 43, Bytes: 8000, Setup: gateStreamWrite},
+	{Name: "Record StreamWrite of three records", Allocs: 78, Bytes: 7936, Setup: gateStreamWriteRecords},
 	{Name: "JSONL Decode of three records", Allocs: 33, Bytes: 5568, Setup: gateDecode},
 }
 

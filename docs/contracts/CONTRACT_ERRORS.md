@@ -29,9 +29,13 @@ purpose so callers can handle them deterministically with `errors.Is` and
 | `lode.ErrSnapshotExpired` | `Snapshot`, `Read`, `WithAnchor` | Snapshot was removed by `Expire` (also matches `lode.ErrNotFound`) |
 
 #### Behavior
-- Opening a view (`ReadRoot.Records`, `ReadRoot.Blobs`), `Manifests`, or
-  unfiltered `ListPartitions` on a dataset without manifests (and not fenced
-  with `lode:removed`) returns `ErrNotFound`.
+- Opening a view (`ReadRoot.Records`, `ReadRoot.Blobs`), unfiltered
+  `Manifests`, or unfiltered `ListPartitions` on a dataset without committed
+  manifests (and not fenced with `lode:removed`) returns `ErrNotFound`.
+- Partition-filtered `Manifests` returns `ErrNotFound` when the dataset has no
+  committed snapshots (including when only a pending first commit exists), and
+  yields zero items without error when the dataset has at least one committed
+  snapshot.
 - `ListDatasets` on an empty store (or a store holding only uncommitted or
   removed datasets) returns an empty slice `[]DatasetID{}`, not an error.
 - `Snapshot` and `Read` (and `volume.Reader.Snapshot`, `volume.Reader.ReadAt`)
@@ -45,7 +49,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 | Error | Source | Meaning |
 |-------|--------|---------|
 | `lode.ErrDatasetsNotModeled` | `Root.ListDatasets`, `ReadRoot.ListDatasets` | Root was opened with `WithFlatPaths()`, which has no common `datasets/` directory |
-| `lode.ErrNotPartitioned` | `ListPartitions`, `Expire` | Non-empty `PartitionListOptions.Prefix` or `ExpireRequest.Partition` supplied on an unpartitioned dataset |
+| `lode.ErrNotPartitioned` | `Manifests`, `ListPartitions`, `Expire` | Non-empty `PartitionPath`, `PartitionListOptions.Prefix`, or `ExpireRequest.Partition` supplied on an unpartitioned dataset |
 | `lode.ErrPartitioningNotSupported` | `Records.StreamWrite` | Single-pass streaming attempted on a partitioned dataset |
 
 ---
@@ -58,8 +62,10 @@ purpose so callers can handle them deterministically with `errors.Is` and
 | `lode.ErrChecksumMismatch` | `Read` on dataset handles and views | Object's stored bytes did not match `ObjectRef.Checksum`, or `Checksum` was empty when `Manifest.ChecksumAlgorithm` was set |
 
 #### Required Dataset Manifest Fields ([`CONTRACT_CORE.md`](CONTRACT_CORE.md))
-- Non-empty `SchemaName`, `FormatVersion`, `DatasetID`, `SnapshotID`,
-  `Compressor`, and `Partitioner`
+- `SchemaName == "lode-manifest"`, supported `FormatVersion` (`"1.0.0"`–`"1.3.0"`),
+  valid `PublicationProtocol` (`""` for `1.0.0`–`1.2.0`; `"canonical-v1"` or
+  `"index-first-v1"` matching `Partitioner` in `1.3.0`), non-empty `DatasetID`,
+  `SnapshotID`, `Compressor`, and `Partitioner` (`"noop"` or `"hive"`)
 - Non-zero `CreatedAt`, valid JSON-object `Metadata`, non-nil `Objects` slice
   (legacy `"files"` accepted when unmarshaling pre-`1.2.0` manifests), and
   non-negative `RowCount`
@@ -86,7 +92,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 
 | Error | Source | Meaning |
 |-------|--------|---------|
-| `lode.ErrInvalidArgument` | `Open`, `OpenReadOnly`, `FS`, `NewFS`, `Prefixed`, `s3.New`, `s3.Bucket` | `nil` factory, `nil` store, `nil` option, missing S3 client/bucket, or invalid `Prefixed` prefix |
+| `lode.ErrInvalidArgument` | `Open`, `OpenReadOnly`, `FS`, `NewFS`, `Prefixed`, `s3.New`, `s3.Bucket` | `nil` factory, `nil` store, `nil` option, non-positive `WithMaxConcurrency`, missing S3 client/bucket, or invalid `Prefixed` prefix |
 | `lode.ErrInvalidArgument` | `Records`, `Blobs`, `RemoveDataset`, `WithAnchor` | Non-segment `DatasetID` or `WithAnchor` `SnapshotID`; `nil` codec, option, layout, compressor, or typed-nil checksum; empty codec name; empty checksum name on a writer or view; partitioned `Blobs`; invalid Hive keys or `By` binding; invalid compressor extension; out-of-range retry option |
 | `lode.ErrInvalidArgument` | `Write`, `StreamWrite`, `NewMetadata`, `volume.Writer.Commit` | `nil` `io.Reader` (`Blobs.StreamWrite`), `nil` iterator (`Records.StreamWrite`), or metadata that does not encode as a JSON object |
 | `lode.ErrInvalidArgument` | `Expire`, `Sweep` | `ExpireRequest` with all selectors unset, or `SweepRequest.Grace <= 0` |

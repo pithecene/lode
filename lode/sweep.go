@@ -24,6 +24,9 @@ func (d *writer) Sweep(ctx context.Context, req SweepRequest) (*SweepReport, err
 	}
 	inv, err := d.sweepInventory(ctx)
 	report.Unparseable = inv.invalidTombstones // examined before any later failure
+	if err == nil && !inv.guard.pending {
+		err = d.checkCommittedHeadSettings(ctx, inv.guard.named)
+	}
 	if err != nil {
 		return report, err
 	}

@@ -34,6 +34,9 @@ func (d *writer) Expire(ctx context.Context, req ExpireRequest) (*ExpireReport, 
 	if err == nil && head.current == "" {
 		err = d.refuseHeadless(ctx)
 	}
+	if err == nil {
+		err = d.checkCommittedHeadSettings(ctx, head.current)
+	}
 	if err != nil {
 		return report, err
 	}

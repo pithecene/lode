@@ -55,6 +55,12 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		if err := d.checkSettings(ctx, parent); err != nil {
 			return err
 		}
+		if parent != "" && d.pendingHead == parent {
+			if err := d.history.CompletePending(ctx, parent); err != nil {
+				return err
+			}
+			d.pendingHead = ""
+		}
 		manifest = d.manifest(p, parent)
 		return d.history.Advance(ctx, expected, p.id, manifest, d.manifestPaths(p.id, p.partitions))
 	})
@@ -65,22 +71,25 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		}
 		return nil, err
 	}
-	d.settled = true
+	d.verifiedHead = p.id
 	return &Snapshot{ID: p.id, Manifest: manifest}, nil
 }
 
 func (d *writer) classifyConflict(ctx context.Context, err error) error {
-	if d.settled || errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, ErrSnapshotConflict) {
+	if errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, ErrSnapshotConflict) {
 		return err
 	}
-	if d.history.Refresh(ctx) != nil {
+	if refreshErr := d.history.Refresh(ctx); refreshErr != nil {
+		if errors.Is(refreshErr, ErrManifestInvalid) || errors.Is(refreshErr, ErrRemoved) {
+			return refreshErr
+		}
 		return err
 	}
 	parent, _, resolveErr := d.history.Resolve(ctx)
 	if resolveErr != nil || parent == "" {
 		return err
 	}
-	if mismatch := d.checkSettings(ctx, parent); errors.Is(mismatch, ErrSettingsMismatch) {
+	if mismatch := d.checkSettings(ctx, parent); errors.Is(mismatch, ErrSettingsMismatch) || errors.Is(mismatch, ErrManifestInvalid) {
 		return mismatch
 	}
 	return err

@@ -124,13 +124,15 @@ wrap the store factory with `Prefixed`:
 root := lode.Open(lode.Prefixed(s3.Bucket(client, "warehouse"), "prod/v1"))
 ```
 
-`WithFlatPaths()`, the sole `RootOption`, omits the `datasets/` directory
+`WithFlatPaths()` omits the `datasets/` directory
 and, on unpartitioned layouts, the `snapshots/` directory
 (`<id>/<snapshot>/manifest.json`). Because flat paths have no common
 `datasets/` prefix, `ListDatasets` returns `ErrDatasetsNotModeled` on a flat
-root. Each manifest of format version `1.2.0` records whether the dataset
+root. Each manifest of format version `1.2.0` and later records whether the dataset
 uses flat paths (`flat`), and Lode returns `ErrSettingsMismatch` when a
 writer or view opens the dataset with a different `WithFlatPaths()` setting.
+`WithMaxConcurrency(n)` bounds the aggregate number of concurrent prefetch
+store reads across all handles and views opened from the root (default: `128`).
 
 ### Record Datasets
 
@@ -283,6 +285,7 @@ constructor, so inapplicable options fail to compile.
 | Option | Type | Target | Notes |
 |--------|------|--------|-------|
 | `WithFlatPaths()` | `RootOption` | `Open`, `OpenReadOnly` | Places datasets at the store root (§Path Topology) |
+| `WithMaxConcurrency(n)` | `RootOption` | `Open`, `OpenReadOnly` | Bounds concurrent prefetch store reads across all handles and views of the root (default: `128`) |
 | `WithSync()` | `FSOption` | `FS`, `NewFS` | Fsyncs temporary object and pointer files and parent directories on publish |
 | `WithLayout(l)` | `ComponentOption` | Writer, View | Writer: `Unpartitioned()` (default) or `Hive(keys...)`. View: expected layout |
 | `WithCompressor(c)` | `ComponentOption` | Writer, View | Writer: compressor (default: `Uncompressed()`), which `WithRecordedComponents()` overrides for a dataset with a head. View: custom compressor matched by name |
@@ -380,7 +383,9 @@ as an incomplete read. An absent inventory path returns `ErrInvalidArgument`.
 - `DatasetID` and `SnapshotID`: dataset and snapshot identifiers
 - `Snapshot`: committed dataset snapshot, embedding `*Manifest`
 - `Manifest`: self-describing snapshot record (`Objects []ObjectRef`,
-  `Metadata`, `RowCount`, settings, and lineage)
+  `Metadata`, `RowCount`, `PublicationProtocol`, settings, and lineage), with
+  protocol constants `PublicationProtocolCanonical` (`"canonical-v1"`) and
+  `PublicationProtocolIndexFirst` (`"index-first-v1"`)
 - `ObjectRef`: persisted data object reference (`Path`, `SizeBytes`,
   `Checksum`, and optional `*ObjectStats`), accepted directly by `OpenObject`
   and `ReaderAt`
@@ -389,7 +394,10 @@ as an incomplete read. An absent inventory path returns `ErrInvalidArgument`.
 - `PartitionPath` and `ParsePartitionPath(s)`: canonical relative partition
   path (zero value denotes the dataset root), returned by `ListPartitions`
 - `ManifestRef` and `LoadedManifest`: manifest locator `(ID, Partition)` and
-  paired `(Ref, *Manifest)` yielded by `Manifests`
+  paired `(Ref, *Manifest)` yielded by `Manifests`. Querying `Manifests` on a
+  non-zero `PartitionPath` of an existing dataset with no matching snapshots
+  yields zero items without error (`ErrNotFound` when the dataset has no
+  committed snapshots, and `ErrNotPartitioned` on unpartitioned layouts)
 - `DatasetListOptions`, `PartitionListOptions`, and `ManifestListOptions`:
   pagination (`Limit`, `StartAfter`) and prefix options for `ListDatasets`,
   `ListPartitions`, and `Manifests`, and `ManifestListOptions.Prefetch`,
@@ -785,9 +793,9 @@ if errors.Is(err, lode.ErrNoSnapshots) {
 | `ErrNoSnapshots` | Dataset or volume has no committed snapshots | Writer handles, `volume` |
 | `ErrPathExists` | Write attempted to an existing immutable path | Storage |
 | `ErrInvalidPath` | Empty or escaping storage path, invalid partition path or prefix, or invalid `ReadRange` bounds | Storage, listing, `ParsePartitionPath`, `Expire` |
-| `ErrInvalidArgument` | Rejected caller argument (`nil` factory, option, codec, reader, or iterator; invalid ID; non-object metadata; non-positive `Sweep` grace; out-of-range retry option) | Roots, handles, `volume` |
+| `ErrInvalidArgument` | Rejected caller argument (`nil` factory, option, codec, reader, or iterator; invalid ID; non-object metadata; non-positive `WithMaxConcurrency` or `Sweep` grace; out-of-range retry option) | Roots, handles, `volume` |
 | `ErrDatasetsNotModeled` | `ListDatasets` called on a root configured with `WithFlatPaths()` | `Root.ListDatasets`, `ReadRoot.ListDatasets` |
-| `ErrNotPartitioned` | Partition prefix or partition expiry requested on an unpartitioned dataset | `ListPartitions`, `Expire` |
+| `ErrNotPartitioned` | Partition filter, prefix, or partition expiry requested on an unpartitioned dataset | `Manifests`, `ListPartitions`, `Expire` |
 | `ErrManifestInvalid` | Persisted manifest failed structural or scope validation | Views, handles, `volume` |
 | `ErrChecksumMismatch` | Stored object bytes did not match the manifest's recorded checksum (or digest was missing) | `Read` on handles and views |
 | `ErrCodecNotStreamable` | `Records.StreamWrite` called with a codec that does not implement `StreamingCodec` | `Records.StreamWrite` |

@@ -63,7 +63,7 @@ func TestStreamWrite_CommitFailure(t *testing.T) {
 		if got := readObject(t, store, pointer); got != rival {
 			t.Fatalf("pointer = %q, want %q", got, rival)
 		}
-		staged := readManifest(t, store, ds.layout.stagedManifestPath(ds.id, attempted))
+		staged := readManifest(t, store, ds.layout.stagedAttemptPath(ds.id, attempted, 0))
 		if len(staged.Objects) != 1 || readObject(t, store, staged.Objects[0].Path) != "payload" {
 			t.Fatal("missing staged blob after an uncertain commit")
 		}

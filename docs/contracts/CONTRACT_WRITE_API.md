@@ -52,16 +52,20 @@ Every writer of a dataset MUST share the dataset's persisted settings
 ([`CONTRACT_CORE.md`](CONTRACT_CORE.md) §Manifest Requirements): codec name,
 `Codec.Describe()`, compressor (`Uncompressed`, `Gzip`, `Zstd`, or custom),
 checksum algorithm (`SHA256`, `CRC32C`, `MD5`, or custom), partitioner and
-ordered Hive keys, and `WithFlatPaths()`.
+ordered Hive keys, `WithFlatPaths()`, and `publication_protocol` (when
+non-empty on the dataset's manifests).
 
-- When a writer opens, and again before its first commit if not yet settled
-  against a post-`1.0.0` manifest, it MUST check its settings against the
+- When a writer opens, and before any commit or retention mutation (`Write`,
+  `StreamWrite`, `Expire`, `Sweep`) whenever `latest` names a snapshot other
+  than the last post-`1.0.0` committed head already verified by this handle,
+  it MUST check its settings against the
   first of the following manifests that exists:
   1. the canonical manifest of the snapshot named by `latest`,
-  2. that snapshot's staged manifest (`<dataset dir>/staged/<id>.json`),
-  3. that snapshot's canonical manifest read a second time (catching a first
-     commit that persisted its canonical manifest and deleted its staged copy
-     between reads 1 and 2), or
+  2. that snapshot's staged manifest (`<dataset dir>/staged/<id>/<attempt>.json`,
+     falling back to legacy `<dataset dir>/staged/<id>.json`),
+  3. that snapshot's canonical manifest read a second time (catching a commit
+     that persisted its canonical manifest and deleted its staged copy between
+     reads 1 and 2), or
   4. the newest manifest selected by scan when the pointer is absent or none
      of reads 1–3 found a manifest.
 - A writer opened with `WithRecordedComponents()` MUST, when a head exists,
@@ -225,11 +229,11 @@ See [`CONTRACT_COMPLEXITY.md`](CONTRACT_COMPLEXITY.md) for complete bounds.
 
 | Operation | Store Calls (warm) | Memory |
 |-----------|-------------------|--------|
-| `Records.Write` (unpartitioned) | 3–4 fixed (`Put` data + `CompareAndSwap` + `Put` manifest) | O(R + encoded) |
-| `Records.Write` (`P` partitions) | `2P + 2` to `2P + 3` | O(R + encoded) |
-| `Blobs.Write` | 3–4 fixed | O(payload) |
-| `Blobs.StreamWrite` | 3–4 fixed | O(1) streaming |
-| `Records.StreamWrite` | 3–4 fixed | O(1) streaming |
+| `Records.Write` (unpartitioned) | 5–6 fixed (`Put` data + `Put` staged + `CompareAndSwap` + `Put` manifest + `Get` pointer + `Delete` staged) | O(R + encoded) |
+| `Records.Write` (`P` partitions) | `2P + 4` to `2P + 5` | O(R + encoded) |
+| `Blobs.Write` | 5–6 fixed | O(payload) |
+| `Blobs.StreamWrite` | 5–6 fixed | O(1) streaming |
+| `Records.StreamWrite` | 5–6 fixed | O(1) streaming |
 
 Hot-path writes after open MUST NOT invoke `Store.List`.
 

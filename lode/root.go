@@ -14,6 +14,8 @@ import (
 // Roots
 // -----------------------------------------------------------------------------
 
+const defaultMaxConcurrency = 128
+
 // Root opens the datasets of one store for writing. Open returns one. Every
 // dataset of a root shares the root's one store value and its path topology.
 // A Root is safe for concurrent use; the handles it returns are not
@@ -21,6 +23,7 @@ import (
 type Root struct {
 	store Store
 	flat  bool
+	sem   chan struct{}
 	err   error // a factory or option error, which every method returns
 }
 
@@ -30,6 +33,7 @@ type Root struct {
 type ReadRoot struct {
 	store Store // the store, behind readOnlyStore
 	flat  bool
+	sem   chan struct{}
 	err   error
 }
 
@@ -39,43 +43,43 @@ type ReadRoot struct {
 //
 //	events, err := lode.Open(lode.FS("/data")).Records(ctx, "events", lode.JSONL[Event]())
 func Open[S Store](f Factory[S], opts ...RootOption) *Root {
-	store, flat, err := openStore(f, opts)
+	store, cfg, err := openStore(f, opts)
 	if err != nil {
 		return &Root{err: err}
 	}
-	return &Root{store: store, flat: flat}
+	return &Root{store: store, flat: cfg.flat, sem: make(chan struct{}, cfg.maxConcurrency)}
 }
 
 // OpenReadOnly calls the factory once and returns a root whose views read
 // the store's datasets and never write. Errors are recorded as by Open.
 func OpenReadOnly[S ObjectStore](f Factory[S], opts ...RootOption) *ReadRoot {
-	store, flat, err := openStore(f, opts)
+	store, cfg, err := openStore(f, opts)
 	if err != nil {
 		return &ReadRoot{err: err}
 	}
-	return &ReadRoot{store: newReadOnlyStore(store), flat: flat}
+	return &ReadRoot{store: newReadOnlyStore(store), flat: cfg.flat, sem: make(chan struct{}, cfg.maxConcurrency)}
 }
 
-func openStore[S ObjectStore](f Factory[S], opts []RootOption) (S, bool, error) {
+func openStore[S ObjectStore](f Factory[S], opts []RootOption) (S, rootConfig, error) {
 	var zero S
-	flat, err := resolveRootConfig(opts)
+	cfg, err := resolveRootConfig(opts)
 	if err != nil {
-		return zero, false, err
+		return zero, rootConfig{}, err
 	}
 	if f == nil {
-		return zero, false, validate.Argument("store factory is required")
+		return zero, rootConfig{}, validate.Argument("store factory is required")
 	}
 	store, err := f()
 	if err != nil {
 		if errors.Is(err, ErrInvalidArgument) {
-			return zero, false, err
+			return zero, rootConfig{}, err
 		}
-		return zero, false, fmt.Errorf("store factory failed: %w", err)
+		return zero, rootConfig{}, fmt.Errorf("store factory failed: %w", err)
 	}
 	if validate.Nil(store) {
-		return zero, false, validate.Argument("store factory returned nil store")
+		return zero, rootConfig{}, validate.Argument("store factory returned nil store")
 	}
-	return store, flat, nil
+	return store, cfg, nil
 }
 
 // ListDatasets returns the IDs of the root's committed datasets in
@@ -239,7 +243,8 @@ type RootOption interface {
 }
 
 type rootConfig struct {
-	flat bool
+	flat           bool
+	maxConcurrency int
 }
 
 type flatOption struct{}
@@ -256,15 +261,32 @@ func WithFlatPaths() RootOption {
 	return flatOption{}
 }
 
-func resolveRootConfig(opts []RootOption) (bool, error) {
-	var cfg rootConfig
+type maxConcurrencyOption int
+
+func (o maxConcurrencyOption) applyRoot(cfg *rootConfig) error {
+	if o <= 0 {
+		return validate.Argument("WithMaxConcurrency: concurrency limit must be positive, got %d", int(o))
+	}
+	cfg.maxConcurrency = int(o)
+	return nil
+}
+
+// WithMaxConcurrency bounds the total number of concurrent store operations
+// initiated by prefetching listings across all handles and views opened from
+// the root (default: 128). Non-positive values fail with ErrInvalidArgument.
+func WithMaxConcurrency(n int) RootOption {
+	return maxConcurrencyOption(n)
+}
+
+func resolveRootConfig(opts []RootOption) (rootConfig, error) {
+	cfg := rootConfig{maxConcurrency: defaultMaxConcurrency}
 	for _, opt := range opts {
 		if opt == nil {
-			return false, validate.Argument("root option must not be nil")
+			return rootConfig{}, validate.Argument("root option must not be nil")
 		}
 		if err := opt.applyRoot(&cfg); err != nil {
-			return false, err
+			return rootConfig{}, err
 		}
 	}
-	return cfg.flat, nil
+	return cfg, nil
 }

@@ -319,9 +319,19 @@ func (d *dataset) collectUnindexedPartitions(
 // Manifests yields the dataset's committed manifests, within partition when
 // non-zero, in (Partition, ID) order after opts.StartAfter and up to
 // opts.Limit. Each manifest in the window is loaded and validated once on
-// demand. Yields ErrNotFound if the dataset holds no manifests.
+// demand. Yields ErrNotFound when the dataset holds no committed snapshots, and
+// yields zero items without error when an existing dataset has no snapshots
+// matching partition.
 func (d *dataset) Manifests(ctx context.Context, partition PartitionPath, opts ManifestListOptions) iter.Seq2[LoadedManifest, error] {
 	return func(yield func(LoadedManifest, error) bool) {
+		if !validPartitionPath(partition.path) {
+			yield(LoadedManifest{}, fmt.Errorf("lode: partition path %q: %w", partition.path, ErrInvalidPath))
+			return
+		}
+		if partition.path != "" && !d.layout.supportsPartitions() {
+			yield(LoadedManifest{}, fmt.Errorf("lode: Manifests partition %q: %w", partition.path, ErrNotPartitioned))
+			return
+		}
 		if err := d.history.CheckLive(ctx); err != nil {
 			yield(LoadedManifest{}, err)
 			return
@@ -332,10 +342,18 @@ func (d *dataset) Manifests(ctx context.Context, partition PartitionPath, opts M
 			return
 		}
 		if !listing.any {
-			yield(LoadedManifest{}, ErrNotFound)
-			return
-		}
-		if partition.path != "" && !d.layout.supportsPartitions() {
+			if partition.path == "" {
+				yield(LoadedManifest{}, ErrNotFound)
+				return
+			}
+			committed, commErr := d.history.HasCommitted(ctx)
+			if commErr != nil {
+				yield(LoadedManifest{}, commErr)
+				return
+			}
+			if !committed {
+				yield(LoadedManifest{}, ErrNotFound)
+			}
 			return
 		}
 		d.yieldLoaded(ctx, inRefOrder(listing.manifests), listing.tombstoned, opts, yield)
@@ -457,7 +475,18 @@ type prefetch struct {
 // listing's wait for its loads never blocks on an unread send.
 func (p *prefetch) startLoad(m listedManifest) chan windowLoad {
 	done := make(chan windowLoad, 1)
-	p.loads.Go(func() { done <- p.d.loadWindowed(p.ctx, m, p.tombstoned) })
+	p.loads.Go(func() {
+		if p.d.sem != nil {
+			select {
+			case p.d.sem <- struct{}{}:
+				defer func() { <-p.d.sem }()
+			case <-p.ctx.Done():
+				done <- windowLoad{err: p.ctx.Err()}
+				return
+			}
+		}
+		done <- p.d.loadWindowed(p.ctx, m, p.tombstoned)
+	})
 	return done
 }
 
@@ -759,20 +788,8 @@ func validateManifest(m *Manifest) error {
 	if m == nil {
 		return &validate.ManifestError{Field: "manifest", Message: "is nil"}
 	}
-	if m.SchemaName == "" {
-		return &validate.ManifestError{Field: "schema_name", Message: "is required"}
-	}
-	if m.FormatVersion == "" {
-		return &validate.ManifestError{Field: "format_version", Message: "is required"}
-	}
-	if m.DatasetID == "" {
-		return &validate.ManifestError{Field: "dataset_id", Message: "is required"}
-	}
-	if m.SnapshotID == "" {
-		return &validate.ManifestError{Field: "snapshot_id", Message: "is required"}
-	}
-	if m.ParentSnapshotID == m.SnapshotID {
-		return &validate.ManifestError{Field: "parent_snapshot_id", Message: "must differ from snapshot_id"}
+	if err := validateManifestHeader(m); err != nil {
+		return err
 	}
 	if m.CreatedAt.IsZero() {
 		return &validate.ManifestError{Field: "created_at", Message: "is required"}
@@ -789,13 +806,57 @@ func validateManifest(m *Manifest) error {
 	if m.Compressor == "" {
 		return &validate.ManifestError{Field: "compressor", Message: "is required"}
 	}
-	if m.Partitioner == "" {
-		return &validate.ManifestError{Field: "partitioner", Message: "is required"}
-	}
 	if err := checkLegacyPaths(m); err != nil {
 		return err
 	}
 	return validateObjects(m.Objects)
+}
+
+func validateManifestHeader(m *Manifest) error {
+	checks := []validate.Check{
+		{Invalid: m.SchemaName == "", Field: "schema_name", Message: "is required"},
+		{Invalid: m.SchemaName != "" && m.SchemaName != manifestSchemaName, Field: "schema_name", Message: fmt.Sprintf("got %q, want %q", m.SchemaName, manifestSchemaName)},
+		{Invalid: m.FormatVersion == "", Field: "format_version", Message: "is required"},
+		{Invalid: m.DatasetID == "", Field: "dataset_id", Message: "is required"},
+		{Invalid: m.SnapshotID == "", Field: "snapshot_id", Message: "is required"},
+		{Invalid: m.ParentSnapshotID == m.SnapshotID, Field: "parent_snapshot_id", Message: "must differ from snapshot_id"},
+		{Invalid: m.Partitioner == "", Field: "partitioner", Message: "is required"},
+		{Invalid: m.Partitioner != "" && m.Partitioner != string(noopPartitioner) && m.Partitioner != string(hivePartitioner), Field: "partitioner", Message: fmt.Sprintf("unsupported partitioner %q", m.Partitioner)},
+	}
+	if err := validate.FirstInvalid(checks); err != nil {
+		return err
+	}
+	return validateFormatAndProtocol(m)
+}
+
+func validateFormatAndProtocol(m *Manifest) error {
+	switch m.FormatVersion {
+	case legacyFormatVersion, v11FormatVersion, v12FormatVersion:
+		if m.PublicationProtocol != "" {
+			return &validate.ManifestError{
+				Field:   "publication_protocol",
+				Message: fmt.Sprintf("must be empty in format version %s, got %q", m.FormatVersion, m.PublicationProtocol),
+			}
+		}
+		return nil
+	case v13FormatVersion:
+		want := PublicationProtocolIndexFirst
+		if m.Partitioner == string(noopPartitioner) {
+			want = PublicationProtocolCanonical
+		}
+		if m.PublicationProtocol != want {
+			return &validate.ManifestError{
+				Field:   "publication_protocol",
+				Message: fmt.Sprintf("got %q, want %q for partitioner %q in format version %s", m.PublicationProtocol, want, m.Partitioner, m.FormatVersion),
+			}
+		}
+		return nil
+	default:
+		return &validate.ManifestError{
+			Field:   "format_version",
+			Message: fmt.Sprintf("unsupported format version %q", m.FormatVersion),
+		}
+	}
 }
 
 func validateObjects(objects []ObjectRef) error {
