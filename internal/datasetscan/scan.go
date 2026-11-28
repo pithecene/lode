@@ -1,0 +1,646 @@
+// Package datasetscan inspects persisted Lode dataset state using the shared
+// datasetlayout grammar without duplicating path or validation logic across
+// lode/inspect and lode/maintain.
+package datasetscan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/pithecene/lode/internal/datasetlayout"
+	"github.com/pithecene/lode/internal/errs"
+	"github.com/pithecene/lode/internal/history"
+	"github.com/pithecene/lode/internal/partref"
+	"github.com/pithecene/lode/internal/storepath"
+	"github.com/pithecene/lode/internal/validate"
+	"github.com/pithecene/lode/lode"
+)
+
+// HeadState classifies the dataset's latest pointer state.
+type HeadState string
+
+const (
+	HeadCommitted            HeadState = "committed"
+	HeadPendingRecoverable   HeadState = "pending-recoverable"
+	HeadPendingUnrecoverable HeadState = "pending-unrecoverable"
+	HeadPointerless          HeadState = "pointerless"
+)
+
+// ResolveStore validates the common store factory, dataset ID, and options for
+// inspect and maintain entrypoints before opening the store.
+func ResolveStore[S lode.ObjectStore](
+	prefix string,
+	factory lode.Factory[S],
+	id lode.DatasetID,
+	applyOpts func() error,
+) (S, error) {
+	var zero S
+	if factory == nil {
+		return zero, validate.Argument("%s: store factory must not be nil", prefix)
+	}
+	if !storepath.Segment(string(id)) {
+		return zero, validate.Argument("%s: dataset ID %q must be %s", prefix, id, storepath.SegmentRule)
+	}
+	if err := applyOpts(); err != nil {
+		return zero, err
+	}
+	store, err := factory()
+	if err != nil {
+		return zero, err
+	}
+	if validate.Nil(store) {
+		return zero, validate.Argument("%s: factory returned nil store", prefix)
+	}
+	return store, nil
+}
+
+// Tombstone is the wire representation of an expiry tombstone.
+type Tombstone struct {
+	SnapshotID        lode.SnapshotID  `json:"snapshot_id"`
+	RequestedAt       time.Time        `json:"requested_at"`
+	ManifestCreatedAt time.Time        `json:"manifest_created_at"`
+	Objects           []lode.ObjectRef `json:"objects"`
+	LegacyFiles       []lode.ObjectRef `json:"files,omitempty"`
+}
+
+// MissingRef identifies a partition reference absent for a live Hive snapshot.
+type MissingRef struct {
+	SnapshotID lode.SnapshotID
+	Partition  string
+}
+
+// Issue records an integrity or metadata anomaly observed during scanning.
+type Issue struct {
+	Kind       string
+	Path       string
+	SnapshotID lode.SnapshotID
+	Detail     string
+}
+
+// PreCanonical holds a legacy Hive snapshot that lacks a canonical manifest.
+type PreCanonical struct {
+	ID       lode.SnapshotID
+	Source   string
+	RawBytes []byte
+	Manifest *lode.Manifest
+}
+
+// StagedPending holds the highest staged manifest attempt of a snapshot.
+type StagedPending struct {
+	ID          lode.SnapshotID
+	HighestSlot int // -1 when loaded from legacy staged/<id>.json
+	RawBytes    []byte
+	Manifest    *lode.Manifest
+}
+
+// Inventory is the complete read-only structural picture of one dataset.
+type Inventory struct {
+	DatasetID          lode.DatasetID
+	Grammar            datasetlayout.Grammar
+	Partitioned        bool
+	Flat               bool
+	HeadID             lode.SnapshotID
+	HeadState          HeadState
+	HeadManifest       *lode.Manifest
+	StagedHead         *StagedPending
+	IndexMarkerPresent bool
+	IndexMarkerValid   bool
+	Canonical          map[lode.SnapshotID]*lode.Manifest
+	PreCanonical       []PreCanonical
+	Live               map[lode.SnapshotID]*lode.Manifest
+	RefsBySnap         map[lode.SnapshotID]map[string]struct{}
+	LegacyPartManifest map[lode.SnapshotID][]string
+	DataBySnap         map[lode.SnapshotID][]string
+	Tombstones         map[lode.SnapshotID]Tombstone
+	IncompleteExpiries []lode.SnapshotID
+	PendingStaged      []lode.SnapshotID
+	MissingRefs        []MissingRef
+	OrphanObjects      []string
+	FormatVersions     []string
+	Protocols          []string
+	Issues             []Issue
+}
+
+// Scan inspects dataset id in store without writing to storage.
+func Scan(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool) (*Inventory, error) {
+	unpart := datasetlayout.NewGrammar(flat, false)
+	headID, hasPointer, err := ReadLatest(ctx, store, unpart.LatestPointerPath(string(id)))
+	if err != nil {
+		return nil, err
+	}
+	keys, err := store.List(ctx, unpart.DatasetPrefix(string(id)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to list dataset %s: %w", id, err)
+	}
+	if !hasPointer && len(keys) == 0 {
+		return nil, fmt.Errorf("lode: dataset %s: %w", id, lode.ErrNotFound)
+	}
+	g := detectGrammar(flat, string(id), keys)
+	inv := &Inventory{
+		DatasetID:          id,
+		Grammar:            g,
+		Partitioned:        g.Partitioned,
+		Flat:               flat,
+		HeadID:             headID,
+		Canonical:          make(map[lode.SnapshotID]*lode.Manifest),
+		Live:               make(map[lode.SnapshotID]*lode.Manifest),
+		RefsBySnap:         make(map[lode.SnapshotID]map[string]struct{}),
+		LegacyPartManifest: make(map[lode.SnapshotID][]string),
+		DataBySnap:         make(map[lode.SnapshotID][]string),
+		Tombstones:         make(map[lode.SnapshotID]Tombstone),
+	}
+	if err := inv.collect(ctx, store, keys, hasPointer); err != nil {
+		return nil, err
+	}
+	return inv, nil
+}
+
+func detectGrammar(flat bool, ds string, keys []string) datasetlayout.Grammar {
+	hive := datasetlayout.NewGrammar(flat, true)
+	for _, k := range keys {
+		if k == hive.IndexCompletePath(ds) {
+			return hive
+		}
+		if sp, ok := hive.Parse(k); ok && sp.Dataset == ds {
+			return hive
+		}
+	}
+	return datasetlayout.NewGrammar(flat, false)
+}
+
+// ReadLatest reads the latest pointer, returning ErrRemoved when fenced.
+func ReadLatest(ctx context.Context, store lode.ObjectStore, pointerPath string) (lode.SnapshotID, bool, error) {
+	raw, err := ReadBytes(ctx, store, pointerPath)
+	if errors.Is(err, lode.ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	target := strings.TrimSpace(string(raw))
+	if target == history.RemovedPointer {
+		return "", true, lode.ErrRemoved
+	}
+	return lode.SnapshotID(target), true, nil
+}
+
+// ReadBytes reads the full byte content of key from store.
+func ReadBytes(ctx context.Context, store lode.ObjectStore, key string) ([]byte, error) {
+	rc, err := store.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { errs.DiscardClose(rc) }()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return nil, fmt.Errorf("lode: failed to read %s: %w", key, err)
+	}
+	return data, nil
+}
+
+func (inv *Inventory) collect(ctx context.Context, store lode.ObjectStore, keys []string, hasPointer bool) error {
+	partManifests, stagedSet, err := inv.classifyKeys(ctx, store, keys)
+	if err != nil {
+		return err
+	}
+	for id := range stagedSet {
+		inv.PendingStaged = append(inv.PendingStaged, id)
+	}
+	slices.Sort(inv.PendingStaged)
+
+	if err := errors.Join(inv.loadPreCanonical(ctx, store, partManifests), inv.checkIndexMarker(ctx, store)); err != nil {
+		return err
+	}
+	return inv.finishCollect(ctx, store, keys, hasPointer)
+}
+
+func (inv *Inventory) finishCollect(ctx context.Context, store lode.ObjectStore, keys []string, hasPointer bool) error {
+	if err := inv.resolveHead(ctx, store, hasPointer); err != nil {
+		return err
+	}
+	inv.computeCompletenessAndOrphans(keys)
+	return nil
+}
+
+func (inv *Inventory) classifyKeys(
+	ctx context.Context,
+	store lode.ObjectStore,
+	keys []string,
+) (map[lode.SnapshotID][]string, map[lode.SnapshotID]struct{}, error) {
+	ds := string(inv.DatasetID)
+	tombPref := inv.Grammar.TombstonesPrefix(ds)
+	stagedPref := inv.Grammar.StagedPrefix(ds)
+	partManifests := make(map[lode.SnapshotID][]string)
+	stagedSet := make(map[lode.SnapshotID]struct{})
+
+	for _, k := range keys {
+		if id, ok := parseTombstoneKey(k, tombPref); ok {
+			if err := inv.loadTombstone(ctx, store, k, id); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if sid := parseStagedKey(k, stagedPref); sid != "" {
+			stagedSet[lode.SnapshotID(sid)] = struct{}{}
+			continue
+		}
+		if err := inv.classifyGrammarKey(ctx, store, k, partManifests); err != nil {
+			return nil, nil, err
+		}
+	}
+	return partManifests, stagedSet, nil
+}
+
+func parseTombstoneKey(k, tombPref string) (lode.SnapshotID, bool) {
+	rest, ok := strings.CutPrefix(k, tombPref)
+	if !ok || !history.IsGeneratedID(rest) {
+		return "", false
+	}
+	return lode.SnapshotID(rest), true
+}
+
+func parseStagedKey(k, stagedPref string) string {
+	if id := datasetlayout.StagedAttemptID(k, stagedPref); id != "" {
+		return id
+	}
+	return datasetlayout.LegacyStagedID(k, stagedPref)
+}
+
+func (inv *Inventory) classifyGrammarKey(
+	ctx context.Context,
+	store lode.ObjectStore,
+	k string,
+	partManifests map[lode.SnapshotID][]string,
+) error {
+	sp, ok := inv.Grammar.Parse(k)
+	if !ok || sp.Dataset != string(inv.DatasetID) {
+		return nil
+	}
+	sid := lode.SnapshotID(sp.Snapshot)
+	switch sp.Kind {
+	case datasetlayout.ManifestLeaf:
+		if sp.Partition == "" {
+			return inv.loadCanonicalManifest(ctx, store, k, sid)
+		}
+		partManifests[sid] = append(partManifests[sid], k)
+		inv.LegacyPartManifest[sid] = append(inv.LegacyPartManifest[sid], k)
+	case datasetlayout.ReferenceLeaf:
+		return inv.loadReference(ctx, store, k, sid, sp.Partition)
+	case datasetlayout.DataLeaf:
+		inv.DataBySnap[sid] = append(inv.DataBySnap[sid], k)
+	}
+	return nil
+}
+
+func (inv *Inventory) loadTombstone(ctx context.Context, store lode.ObjectStore, key string, id lode.SnapshotID) error {
+	raw, err := ReadBytes(ctx, store, key)
+	if errors.Is(err, lode.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	t, vErr := DecodeTombstone(raw, id)
+	if vErr != nil {
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-tombstone", Path: key, SnapshotID: id, Detail: vErr.Error()})
+		return nil
+	}
+	inv.Tombstones[id] = t
+	return nil
+}
+
+func (inv *Inventory) loadCanonicalManifest(ctx context.Context, store lode.ObjectStore, key string, id lode.SnapshotID) error {
+	raw, err := ReadBytes(ctx, store, key)
+	if errors.Is(err, lode.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+	if vErr != nil {
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: key, SnapshotID: id, Detail: vErr.Error()})
+		return nil
+	}
+	inv.Canonical[id] = m
+	inv.Live[id] = m
+	return nil
+}
+
+func (inv *Inventory) loadReference(ctx context.Context, store lode.ObjectStore, key string, id lode.SnapshotID, part string) error {
+	raw, err := ReadBytes(ctx, store, key)
+	if errors.Is(err, lode.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, vErr := partref.DecodeReference(raw, string(inv.DatasetID), string(id), part); vErr != nil {
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-reference", Path: key, SnapshotID: id, Detail: vErr.Error()})
+		return nil
+	}
+	if inv.RefsBySnap[id] == nil {
+		inv.RefsBySnap[id] = make(map[string]struct{})
+	}
+	inv.RefsBySnap[id][part] = struct{}{}
+	return nil
+}
+
+func (inv *Inventory) loadPreCanonical(ctx context.Context, store lode.ObjectStore, partManifests map[lode.SnapshotID][]string) error {
+	var ids []lode.SnapshotID
+	for id := range partManifests {
+		if _, hasCanon := inv.Canonical[id]; !hasCanon {
+			if _, tomb := inv.Tombstones[id]; !tomb {
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		paths := partManifests[id]
+		slices.Sort(paths)
+		raw, err := ReadBytes(ctx, store, paths[0])
+		if errors.Is(err, lode.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+		if vErr != nil {
+			inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: paths[0], SnapshotID: id, Detail: vErr.Error()})
+			continue
+		}
+		inv.PreCanonical = append(inv.PreCanonical, PreCanonical{ID: id, Source: paths[0], RawBytes: raw, Manifest: m})
+		inv.Live[id] = m
+	}
+	return nil
+}
+
+func (inv *Inventory) checkIndexMarker(ctx context.Context, store lode.ObjectStore) error {
+	if !inv.Partitioned {
+		return nil
+	}
+	markerKey := inv.Grammar.IndexCompletePath(string(inv.DatasetID))
+	raw, err := ReadBytes(ctx, store, markerKey)
+	if errors.Is(err, lode.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	inv.IndexMarkerPresent = true
+	if _, vErr := partref.DecodeIndexComplete(raw, string(inv.DatasetID)); vErr != nil {
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-index-marker", Path: markerKey, Detail: vErr.Error()})
+		return nil
+	}
+	inv.IndexMarkerValid = true
+	return nil
+}
+
+func (inv *Inventory) resolveHead(ctx context.Context, store lode.ObjectStore, hasPointer bool) error {
+	if !hasPointer || inv.HeadID == "" {
+		inv.HeadState = HeadPointerless
+		return nil
+	}
+	if !storepath.Segment(string(inv.HeadID)) || !history.IsGeneratedID(inv.HeadID) {
+		inv.HeadState = HeadPendingUnrecoverable
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-head-pointer", Path: inv.Grammar.LatestPointerPath(string(inv.DatasetID)), SnapshotID: inv.HeadID, Detail: "pointer is not a generated snapshot ID"})
+		return nil
+	}
+	if m, ok := inv.Live[inv.HeadID]; ok {
+		inv.HeadState = HeadCommitted
+		inv.HeadManifest = m
+		return nil
+	}
+	aborted, err := store.Exists(ctx, inv.Grammar.AbortedPath(string(inv.DatasetID), string(inv.HeadID)))
+	if err != nil {
+		return fmt.Errorf("failed to check abort marker: %w", err)
+	}
+	if !aborted {
+		staged, sErr := ProbeStaged(ctx, store, inv.DatasetID, inv.HeadID, inv.Flat)
+		if sErr != nil {
+			return sErr
+		}
+		if staged != nil {
+			inv.HeadState = HeadPendingRecoverable
+			inv.StagedHead = staged
+			if !inv.Partitioned && staged.Manifest.Partitioner == "hive" {
+				inv.Grammar = datasetlayout.NewGrammar(inv.Flat, true)
+				inv.Partitioned = true
+			}
+			return nil
+		}
+	}
+	inv.HeadState = HeadPendingUnrecoverable
+	return nil
+}
+
+// ProbeStaged probes per-attempt staged manifests (0..k) or legacy staged/<id>.json.
+func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID, id lode.SnapshotID, flat bool) (*StagedPending, error) {
+	g := datasetlayout.NewGrammar(flat, false)
+	var latestRaw []byte
+	var latestManifest *lode.Manifest
+	highest := -1
+	for attempt := 0; ; attempt++ {
+		p := g.StagedAttemptPath(string(ds), string(id), attempt)
+		raw, err := ReadBytes(ctx, store, p)
+		if errors.Is(err, lode.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		m, vErr := DecodeManifestBytes(raw, ds, id)
+		if vErr != nil {
+			return nil, vErr
+		}
+		latestRaw, latestManifest, highest = raw, m, attempt
+	}
+	if latestManifest != nil {
+		return &StagedPending{ID: id, HighestSlot: highest, RawBytes: latestRaw, Manifest: latestManifest}, nil
+	}
+	legacyRaw, err := ReadBytes(ctx, store, g.StagedManifestPath(string(ds), string(id)))
+	if errors.Is(err, lode.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m, vErr := DecodeManifestBytes(legacyRaw, ds, id)
+	if vErr != nil {
+		return nil, vErr
+	}
+	return &StagedPending{ID: id, HighestSlot: -1, RawBytes: legacyRaw, Manifest: m}, nil
+}
+
+func (inv *Inventory) computeCompletenessAndOrphans(keys []string) {
+	versions := make(map[string]struct{})
+	protocols := make(map[string]struct{})
+
+	var liveIDs []lode.SnapshotID
+	for id, t := range inv.Tombstones {
+		_, hasCanon := inv.Canonical[id]
+		hasPart := len(inv.LegacyPartManifest[id]) > 0 || len(inv.RefsBySnap[id]) > 0
+		hasData := len(inv.DataBySnap[id]) > 0
+		if m, ok := inv.Canonical[id]; ok && !TombstoneDescribes(t, m) {
+			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: inv.Grammar.TombstonePath(string(inv.DatasetID), string(id)), SnapshotID: id, Detail: "tombstone does not match canonical manifest"})
+			continue
+		}
+		delete(inv.Live, id)
+		if hasCanon || hasPart || hasData {
+			inv.IncompleteExpiries = append(inv.IncompleteExpiries, id)
+		}
+	}
+	slices.Sort(inv.IncompleteExpiries)
+
+	for id, m := range inv.Live {
+		liveIDs = append(liveIDs, id)
+		versions[m.FormatVersion] = struct{}{}
+		if m.PublicationProtocol != "" {
+			protocols[m.PublicationProtocol] = struct{}{}
+		}
+	}
+	slices.Sort(liveIDs)
+	inv.FormatVersions = sortedKeys(versions)
+	inv.Protocols = sortedKeys(protocols)
+
+	if inv.Partitioned {
+		inv.findMissingReferences(liveIDs)
+	}
+	inv.findOrphans(keys)
+}
+
+func (inv *Inventory) findMissingReferences(liveIDs []lode.SnapshotID) {
+	for _, id := range liveIDs {
+		m := inv.Live[id]
+		refs := inv.RefsBySnap[id]
+		needed := OwnedPartitions(inv.Grammar, inv.DatasetID, id, m.Objects)
+		for _, part := range needed {
+			if _, ok := refs[part]; !ok {
+				inv.MissingRefs = append(inv.MissingRefs, MissingRef{SnapshotID: id, Partition: part})
+			}
+		}
+	}
+}
+
+func (inv *Inventory) findOrphans(keys []string) {
+	for _, k := range keys {
+		sp, ok := inv.Grammar.Parse(k)
+		if !ok || sp.Dataset != string(inv.DatasetID) || (sp.Kind != datasetlayout.DataLeaf && sp.Kind != datasetlayout.ReferenceLeaf) {
+			continue
+		}
+		sid := lode.SnapshotID(sp.Snapshot)
+		if _, live := inv.Live[sid]; live {
+			continue
+		}
+		if _, tomb := inv.Tombstones[sid]; tomb {
+			continue
+		}
+		if inv.StagedHead != nil && inv.StagedHead.ID == sid {
+			continue
+		}
+		inv.OrphanObjects = append(inv.OrphanObjects, k)
+	}
+	slices.Sort(inv.OrphanObjects)
+}
+
+// OwnedPartitions extracts sorted unique Hive partition paths from objects of snapshot.
+func OwnedPartitions(g datasetlayout.Grammar, ds lode.DatasetID, snap lode.SnapshotID, objects []lode.ObjectRef) []string {
+	seen := make(map[string]struct{})
+	for _, obj := range objects {
+		sp, ok := g.Parse(obj.Path)
+		if ok && sp.Kind == datasetlayout.DataLeaf && sp.Dataset == string(ds) && sp.Snapshot == string(snap) && sp.Partition != "" && datasetlayout.ValidPartitionPath(sp.Partition) {
+			seen[sp.Partition] = struct{}{}
+		}
+	}
+	return sortedKeys(seen)
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// DecodeManifestBytes unmarshals and validates a dataset Manifest.
+func DecodeManifestBytes(data []byte, wantDS lode.DatasetID, wantSnap lode.SnapshotID) (*lode.Manifest, error) {
+	var m lode.Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("lode: failed to unmarshal manifest: %w", err)
+	}
+	checks := []validate.Check{
+		{Invalid: m.SchemaName != "lode-manifest", Field: "schema_name", Message: fmt.Sprintf("got %q, want \"lode-manifest\"", m.SchemaName)},
+		{Invalid: wantDS != "" && m.DatasetID != wantDS, Field: "dataset_id", Message: fmt.Sprintf("got %q, want %q", m.DatasetID, wantDS)},
+		{Invalid: wantSnap != "" && m.SnapshotID != wantSnap, Field: "snapshot_id", Message: fmt.Sprintf("got %q, want %q", m.SnapshotID, wantSnap)},
+		{Invalid: m.CreatedAt.IsZero(), Field: "created_at", Message: "is required"},
+		{Invalid: !m.Metadata.Valid(), Field: "metadata", Message: "must be a valid JSON object"},
+		{Invalid: m.Objects == nil, Field: "objects", Message: "must not be nil"},
+		{Invalid: m.RowCount < 0, Field: "row_count", Message: "must be non-negative"},
+		{Invalid: m.Compressor == "", Field: "compressor", Message: "is required"},
+		{Invalid: m.Partitioner != "noop" && m.Partitioner != "hive", Field: "partitioner", Message: fmt.Sprintf("unsupported %q", m.Partitioner)},
+	}
+	if err := validate.FirstInvalid(checks); err != nil {
+		return nil, err
+	}
+	return &m, checkManifestVersion(&m)
+}
+
+func checkManifestVersion(m *lode.Manifest) error {
+	switch m.FormatVersion {
+	case "1.0.0", "1.1.0", "1.2.0":
+		if m.PublicationProtocol != "" || m.PartitionIndex != "" {
+			return &validate.ManifestError{Field: "publication_protocol", Message: "protocol and partition_index must be empty before 1.3.0"}
+		}
+		return nil
+	case "1.3.0":
+		want := lode.PublicationProtocolIndexFirst
+		if m.Partitioner == "noop" {
+			want = lode.PublicationProtocolCanonical
+		}
+		if m.PublicationProtocol != want {
+			return &validate.ManifestError{Field: "publication_protocol", Message: fmt.Sprintf("got %q, want %q", m.PublicationProtocol, want)}
+		}
+		if m.PartitionIndex != "" && (m.Partitioner == "noop" || m.PartitionIndex != lode.PartitionIndexComplete) {
+			return &validate.ManifestError{Field: "partition_index", Message: fmt.Sprintf("invalid %q", m.PartitionIndex)}
+		}
+		return nil
+	default:
+		return &validate.ManifestError{Field: "format_version", Message: fmt.Sprintf("unsupported %q", m.FormatVersion)}
+	}
+}
+
+// DecodeTombstone parses and validates a tombstone object.
+func DecodeTombstone(data []byte, wantID lode.SnapshotID) (Tombstone, error) {
+	if len(data) == 0 {
+		return Tombstone{}, errors.New("lode: empty tombstone")
+	}
+	var t Tombstone
+	if err := json.Unmarshal(data, &t); err != nil {
+		return Tombstone{}, fmt.Errorf("lode: failed to unmarshal tombstone: %w", err)
+	}
+	if t.Objects == nil && t.LegacyFiles != nil {
+		t.Objects = t.LegacyFiles
+	}
+	if t.SnapshotID != wantID || t.Objects == nil {
+		return Tombstone{}, fmt.Errorf("lode: invalid tombstone for %s", wantID)
+	}
+	return t, nil
+}
+
+// TombstoneDescribes reports whether t matches manifest m's CreatedAt and object inventory.
+func TombstoneDescribes(t Tombstone, m *lode.Manifest) bool {
+	return t.ManifestCreatedAt.Equal(m.CreatedAt) &&
+		slices.EqualFunc(t.Objects, m.Objects, func(a, b lode.ObjectRef) bool {
+			return a.Path == b.Path && a.SizeBytes == b.SizeBytes
+		})
+}
