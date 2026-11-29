@@ -174,19 +174,12 @@ func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 func TestVerifyDataset_RejectsInvalidManifestObjects(t *testing.T) {
 	t.Parallel()
 	store := lode.NewMemory()
-	ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D]())
-	if err != nil {
+	snapID := history.NewID()
+	if err := store.Put(t.Context(), "datasets/events/latest", strings.NewReader(snapID)); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := ds.Write(t.Context(), lode.R(lode.D{"n": 1}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonKey := "datasets/events/snapshots/" + string(snap.ID) + "/manifest.json"
-	if err := store.Delete(t.Context(), canonKey); err != nil {
-		t.Fatal(err)
-	}
-	badManifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.3.0","publication_protocol":"canonical-v1","dataset_id":"events","snapshot_id":%q,"created_at":"2026-11-28T00:00:00Z","metadata":{},"objects":[{"path":"","size_bytes":-1}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"noop"}`, snap.ID)
+	canonKey := "datasets/events/snapshots/" + snapID + "/manifest.json"
+	badManifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.3.0","publication_protocol":"canonical-v1","dataset_id":"events","snapshot_id":%q,"created_at":"2026-11-28T00:00:00Z","metadata":{},"objects":[{"path":"","size_bytes":-1}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"noop"}`, snapID)
 	if err := store.Put(t.Context(), canonKey, strings.NewReader(badManifest)); err != nil {
 		t.Fatal(err)
 	}

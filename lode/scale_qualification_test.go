@@ -197,21 +197,7 @@ func seedScaleDataset(t testing.TB, nSnapshots int) (*scaleHiveStore, *Records[D
 	if err != nil {
 		t.Fatal(err)
 	}
-	var targetIDs []SnapshotID
-	for seq := range 5 {
-		snap, wErr := ds.Write(ctx, R(
-			D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-target", "seq": seq},
-		), nil)
-		if wErr != nil {
-			t.Fatal(wErr)
-		}
-		targetIDs = append(targetIDs, snap.ID)
-	}
-	if _, err := ds.Write(ctx, R(
-		D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-head", "seq": 99},
-	), nil); err != nil {
-		t.Fatal(err)
-	}
+	targetIDs := writeTargetRunCommits(ctx, t, ds, "r-head")
 	return store, ds, targetIDs
 }
 
