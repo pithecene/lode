@@ -280,9 +280,10 @@ type dataset struct {
 
 type writer struct {
 	*dataset
-	retry        retry.Config
-	verifiedHead SnapshotID
-	pendingHead  SnapshotID
+	retry           retry.Config
+	verifiedHead    SnapshotID
+	pendingHead     SnapshotID
+	pendingManifest *Manifest
 	// writes are the components a write uses: the caller's, or the head's
 	// under WithRecordedComponents. The dataset's components stay the
 	// caller's, which resolve a snapshot's recorded names for reads.

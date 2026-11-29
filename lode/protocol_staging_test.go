@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-openapi/testify/v2/assert"
+
 	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/testutil"
 )
@@ -472,4 +473,78 @@ func TestRoot_WithMaxConcurrency(t *testing.T) {
 	if got := meter.peak.Load(); got > capLimit {
 		t.Fatalf("peak concurrent Gets = %d, want <= %d", got, capLimit)
 	}
+}
+
+func TestStagedPendingCommit_SweepKeepsDataAndMissingDataFailsCompletion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sweep past grace holds recoverable staged head data for completion", func(t *testing.T) {
+		store := NewMemory()
+		ds := openOn(t, store, jsonl)
+		first, err := ds.Write(t.Context(), R(D{"seq": 1}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetPutError(errors.New("injected: canonical manifest lost"), "/manifest.json")
+		if _, err := tryWrite(t, faulty, jsonl, R(D{"seq": 2})); err == nil {
+			t.Fatal("expected canonical manifest write failure")
+		}
+		pendingID := SnapshotID(strings.TrimSpace(readObject(t, store, "datasets/events/latest")))
+		if pendingID == first.ID {
+			t.Fatal("expected latest pointer to advance to pending commit")
+		}
+
+		sweeper := openOn(t, store, jsonl)
+		rep, err := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
+		if err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		if rep.Orphans != 0 || rep.Objects != 0 {
+			t.Fatalf("Sweep report = %+v, want 0 objects reclaimed from recoverable staged head", rep)
+		}
+
+		recoveredWriter := openOn(t, store, jsonl)
+		third, err := recoveredWriter.Write(t.Context(), R(D{"seq": 3}), nil)
+		if err != nil {
+			t.Fatalf("Write after Sweep: %v", err)
+		}
+		if third.ParentSnapshotID != pendingID {
+			t.Fatalf("third parent = %s, want %s", third.ParentSnapshotID, pendingID)
+		}
+		rows, err := recoveredWriter.Read(t.Context(), pendingID)
+		if err != nil || len(rows) != 1 || rows[0]["seq"] != float64(2) {
+			t.Fatalf("Read(pendingID) = %v, %v; want seq=2", rows, err)
+		}
+	})
+
+	t.Run("completion refuses staged parent whose data object is missing", func(t *testing.T) {
+		store := NewMemory()
+		ds := openOn(t, store, jsonl)
+		if _, err := ds.Write(t.Context(), R(D{"seq": 1}), nil); err != nil {
+			t.Fatal(err)
+		}
+
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetPutError(errors.New("injected: canonical manifest lost"), "/manifest.json")
+		if _, err := tryWrite(t, faulty, jsonl, R(D{"seq": 2})); err == nil {
+			t.Fatal("expected canonical manifest write failure")
+		}
+		pendingID := SnapshotID(strings.TrimSpace(readObject(t, store, "datasets/events/latest")))
+		keys, err := store.List(t.Context(), "datasets/events/snapshots/"+string(pendingID)+"/data/")
+		if err != nil || len(keys) == 0 {
+			t.Fatalf("List pending data = %v, %v", keys, err)
+		}
+		for _, k := range keys {
+			if err := store.Delete(t.Context(), k); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		fresh := openOn(t, store, jsonl)
+		if _, err := fresh.Write(t.Context(), R(D{"seq": 3}), nil); !errors.Is(err, ErrHeadUncommitted) {
+			t.Fatalf("Write over missing pending data = %v, want ErrHeadUncommitted", err)
+		}
+	})
 }
