@@ -133,12 +133,6 @@ type Inventory struct {
 	concurrency int
 }
 
-// Scan inspects dataset id in store without writing to storage using
-// DefaultConcurrency.
-func Scan(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool) (*Inventory, error) {
-	return ScanWithConcurrency(ctx, store, id, flat, DefaultConcurrency)
-}
-
 // ScanWithConcurrency inspects dataset id in store using up to concurrency
 // bounded worker goroutines for object reads.
 func ScanWithConcurrency(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool, concurrency int) (*Inventory, error) {

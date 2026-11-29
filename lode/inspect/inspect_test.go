@@ -58,28 +58,31 @@ func TestVerifyDataset_HealthyIndexFirstAndFlat(t *testing.T) {
 	}
 }
 
+func seedHiveDayEvents(t *testing.T, days ...string) (lode.Store, []*lode.Snapshot) {
+	t.Helper()
+	store := lode.NewMemory()
+	ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snaps := make([]*lode.Snapshot, 0, len(days))
+	for _, d := range days {
+		snap, wErr := ds.Write(t.Context(), lode.R(lode.D{"day": d}), nil)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		snaps = append(snaps, snap)
+	}
+	return store, snaps
+}
+
 func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
 	t.Run("legacy pre-canonical, missing reference, incomplete expiry, and orphan", func(t *testing.T) {
-		store := lode.NewMemory()
-		ds, err := lode.Open(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		preSnap, err := ds.Write(ctx, lode.R(lode.D{"day": "d1"}), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		expSnap, err := ds.Write(ctx, lode.R(lode.D{"day": "d2"}), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		headSnap, err := ds.Write(ctx, lode.R(lode.D{"day": "d3"}), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		store, snaps := seedHiveDayEvents(t, "d1", "d2", "d3")
+		preSnap, expSnap, headSnap := snaps[0], snaps[1], snaps[2]
 
 		// Convert preSnap into a pre-canonical 1.2.0 snapshot.
 		downgradeToPreCanonical12(t, store, "events", preSnap.ID, "day=d1")
@@ -195,24 +198,12 @@ func TestVerifyDataset_RejectsInvalidManifestObjects(t *testing.T) {
 func TestVerifyDataset_DetectsPostMigrationProtocolRegression(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	store := lode.NewMemory()
-	ds, err := lode.Open(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := ds.Write(ctx, lode.R(lode.D{"day": "d1"}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := ds.Write(ctx, lode.R(lode.D{"day": "d2"}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, snaps := seedHiveDayEvents(t, "d1", "d2")
+	second := snaps[1]
 	downgradeCanonicalTo12(t, store, "datasets/events/segments/"+string(second.ID)+"/manifest.json")
 	if err := store.Delete(ctx, "datasets/events/partitions/day=d2/segments/"+string(second.ID)+"/reference"); err != nil {
 		t.Fatal(err)
 	}
-	_ = first
 
 	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events")
 	if err != nil {

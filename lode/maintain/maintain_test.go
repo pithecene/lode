@@ -28,15 +28,21 @@ func mustWriteD(t *testing.T, ds *lode.Records[lode.D], rows ...lode.D) *lode.Sn
 	return snap
 }
 
-func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
-	t.Parallel()
-
+func openHiveDayRunEvents(t *testing.T) (lode.Store, *lode.Records[lode.D], lode.Layout) {
+	t.Helper()
 	store := lode.NewMemory()
 	layout := lode.Hive("day", "run_id")
 	ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return store, ds, layout
+}
+
+func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
+	t.Parallel()
+
+	store, ds, layout := openHiveDayRunEvents(t)
 
 	s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "v": 1})
 	s2 := mustWriteD(t, ds,
@@ -528,6 +534,17 @@ func (s *appliedErrorCASStore) CompareAndSwap(ctx context.Context, p, expected, 
 	return s.appliedErr
 }
 
+func assertRecoverHeadErrorAndEmptyPrefix(t *testing.T, callStore, listStore lode.Store, wantErr error, emptyPrefix string) {
+	t.Helper()
+	if _, err := maintain.RecoverHead(t.Context(), lode.Use[lode.Store](callStore), "events"); !errors.Is(err, wantErr) {
+		t.Fatalf("RecoverHead = %v, want %v", err, wantErr)
+	}
+	keys, err := listStore.List(t.Context(), emptyPrefix)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("expected no keys under %s, got %v, %v", emptyPrefix, keys, err)
+	}
+}
+
 func TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS(t *testing.T) {
 	t.Parallel()
 
@@ -536,13 +553,7 @@ func TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS(t *testing.T) {
 		if err := store.CompareAndSwap(t.Context(), "datasets/events/latest", string(good.ID), "../../other/aborted/123"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events"); !errors.Is(err, lode.ErrManifestInvalid) {
-			t.Fatalf("RecoverHead(malformed) = %v, want ErrManifestInvalid", err)
-		}
-		keys, err := store.List(t.Context(), "datasets/other/")
-		if err != nil || len(keys) != 0 {
-			t.Fatalf("unexpected cross-dataset writes: %v, %v", keys, err)
-		}
+		assertRecoverHeadErrorAndEmptyPrefix(t, store, store, lode.ErrManifestInvalid, "datasets/other/")
 	})
 
 	t.Run("retrying RecoverHead reuses valid existing abort fence", func(t *testing.T) {
@@ -653,23 +664,24 @@ func TestRecoverHead_FollowsParentLineageAndFailsClosedOnAmbiguity(t *testing.T)
 	})
 }
 
+func seedRestartableLegacyHive(t *testing.T) (lode.Store, lode.Layout) {
+	t.Helper()
+	store, ds, layout := openHiveDayRunEvents(t)
+	s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "n": 1})
+	s2 := mustWriteD(t, ds, lode.D{"day": "2026-11-27", "run_id": "r2", "n": 2})
+	makePreCanonicalFormat10(t, store, s1.ID, "day=2026-11-26/run_id=r1")
+	makeLegacy12WithoutRefs(t, store, s2.ID, "day=2026-11-27/run_id=r2")
+	if err := store.Delete(t.Context(), "datasets/events/index-complete.json"); err != nil {
+		t.Fatal(err)
+	}
+	return store, layout
+}
+
 func TestMigrateIndexFirst_RestartabilityAndInventoryEquivalence(t *testing.T) {
 	t.Parallel()
 	for _, failTarget := range []string{"/manifest.json", "/reference", "index-complete.json"} {
 		t.Run("interrupted_at_"+strings.TrimPrefix(failTarget, "/"), func(t *testing.T) {
-			store := lode.NewMemory()
-			layout := lode.Hive("day", "run_id")
-			ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "n": 1})
-			s2 := mustWriteD(t, ds, lode.D{"day": "2026-11-27", "run_id": "r2", "n": 2})
-			makePreCanonicalFormat10(t, store, s1.ID, "day=2026-11-26/run_id=r1")
-			makeLegacy12WithoutRefs(t, store, s2.ID, "day=2026-11-27/run_id=r2")
-			if err := store.Delete(t.Context(), "datasets/events/index-complete.json"); err != nil {
-				t.Fatal(err)
-			}
+			store, layout := seedRestartableLegacyHive(t)
 
 			beforeRows := readAllDatasetRows(t, store, layout)
 			faulty := testutil.NewFaultStore(store)
@@ -802,13 +814,7 @@ func TestMaintain_ConcurrencyValidationAndConcurrentRemovalFence(t *testing.T) {
 				errs.IgnoreError(mem.Put(t.Context(), "datasets/events/latest", strings.NewReader(history.RemovedPointer)))
 			}
 		})
-		if _, err := maintain.RecoverHead(t.Context(), lode.Use[lode.Store](hooked), "events"); !errors.Is(err, lode.ErrRemoved) {
-			t.Fatalf("RecoverHead racing RemoveDataset = %v, want ErrRemoved", err)
-		}
-		keys, err := mem.List(t.Context(), "datasets/events/segments/")
-		if err != nil || len(keys) != 0 {
-			t.Fatalf("expected canonical manifest cleaned up after removal fence, got %v, %v", keys, err)
-		}
+		assertRecoverHeadErrorAndEmptyPrefix(t, hooked, mem, lode.ErrRemoved, "datasets/events/segments/")
 	})
 
 	t.Run("recoverAbandoned deletes abort fence when canonical manifest appears concurrently", func(t *testing.T) {

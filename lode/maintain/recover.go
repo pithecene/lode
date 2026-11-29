@@ -203,7 +203,7 @@ func resolveRecoveryTarget(
 		if _, ok := inv.Live[explicit]; !ok {
 			return "", fmt.Errorf("lode: target head %s of dataset %s: %w", explicit, inv.DatasetID, lode.ErrNotFound)
 		}
-		if hasChild[explicit] {
+		if _, hasDescendant := hasChild[explicit]; hasDescendant {
 			return "", validate.Argument("WithTargetHead: snapshot %s has live descendant commits", explicit)
 		}
 		return explicit, nil
@@ -213,12 +213,12 @@ func resolveRecoveryTarget(
 
 func analyzeLiveLineage(
 	inv *datasetscan.Inventory,
-) (tips []lode.SnapshotID, segRoot map[lode.SnapshotID]lode.SnapshotID, hasChild map[lode.SnapshotID]bool, err error) {
-	hasChild = make(map[lode.SnapshotID]bool, len(inv.Live))
+) (tips []lode.SnapshotID, segRoot map[lode.SnapshotID]lode.SnapshotID, hasChild map[lode.SnapshotID]struct{}, err error) {
+	hasChild = make(map[lode.SnapshotID]struct{}, len(inv.Live))
 	for _, m := range inv.Live {
 		if m.ParentSnapshotID != "" {
 			if _, liveParent := inv.Live[m.ParentSnapshotID]; liveParent {
-				hasChild[m.ParentSnapshotID] = true
+				hasChild[m.ParentSnapshotID] = struct{}{}
 			}
 		}
 	}
@@ -229,7 +229,7 @@ func analyzeLiveLineage(
 			return nil, nil, nil, cErr
 		}
 		segRoot[id] = root
-		if !hasChild[id] {
+		if _, nonTerminal := hasChild[id]; !nonTerminal {
 			tips = append(tips, id)
 		}
 	}
