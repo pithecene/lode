@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetscan"
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/partref"
 	"github.com/pithecene/lode/internal/storepath"
+	"github.com/pithecene/lode/internal/validate"
 	"github.com/pithecene/lode/lode"
 )
 
@@ -21,10 +23,16 @@ import (
 //     publishes its canonical manifest (and any missing 1.3.0 partition references)
 //     and removes the staged copies (RecoveryCompletedStaged).
 //   - If latest is missing alongside committed snapshots, RecoverHead creates
-//     latest pointing to the newest non-expired committed snapshot (RecoveryCreatedPointer).
+//     latest pointing to the terminal committed snapshot in parent-lineage
+//     order (RecoveryCreatedPointer).
 //   - If latest names an unrecoverable snapshot without a committed or staged
 //     manifest, RecoverHead writes an aborted/<id>.json fence and atomically
-//     rewinds latest to the newest committed snapshot (RecoveryRewoundAbandoned).
+//     rewinds latest to the terminal committed snapshot in parent-lineage
+//     order (RecoveryRewoundAbandoned).
+//
+// When interior tombstone settlements or forked manifests leave multiple
+// ambiguous terminal lineage tips, RecoverHead fails closed with
+// lode.ErrHeadUncommitted unless disambiguated via WithTargetHead.
 func RecoverHead[S lode.Store](
 	ctx context.Context,
 	factory lode.Factory[S],
@@ -35,7 +43,7 @@ func RecoverHead[S lode.Store](
 	if err != nil {
 		return nil, err
 	}
-	inv, err := datasetscan.Scan(ctx, store, id, cfg.flat)
+	inv, err := datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -82,9 +90,9 @@ func recoverPointerless(
 	inv *datasetscan.Inventory,
 	cfg config,
 ) (*RecoveryReport, error) {
-	target, ok := newestLiveSnapshot(inv)
-	if !ok {
-		return nil, fmt.Errorf("lode: dataset %s has no committed snapshots to recover: %w", inv.DatasetID, lode.ErrNoSnapshots)
+	target, err := resolveRecoveryTarget(inv, cfg.targetHead, "has no committed snapshots to recover")
+	if err != nil {
+		return nil, err
 	}
 	if !cfg.dryRun {
 		pointer := inv.Grammar.LatestPointerPath(string(inv.DatasetID))
@@ -110,6 +118,10 @@ func recoverAbandoned(
 	if !storepath.Segment(string(abandoned)) || !history.IsGeneratedID(abandoned) {
 		return nil, fmt.Errorf("lode: dataset %s latest pointer %q is not a valid snapshot ID: %w", inv.DatasetID, abandoned, lode.ErrManifestInvalid)
 	}
+	target, err := resolveRecoveryTarget(inv, cfg.targetHead, fmt.Sprintf("has no committed parent behind abandoned head %s", abandoned))
+	if err != nil {
+		return nil, err
+	}
 	if !cfg.dryRun {
 		abortKey := inv.Grammar.AbortedPath(string(inv.DatasetID), string(abandoned))
 		if err := putAbortFence(ctx, store, abortKey, inv.DatasetID, abandoned); err != nil {
@@ -120,14 +132,25 @@ func recoverAbandoned(
 			return nil, err
 		}
 		if canonPresent {
+			errs.IgnoreError(deleteIgnoreAbsent(ctx, store, abortKey))
 			return &RecoveryReport{DatasetID: inv.DatasetID, Action: RecoveryNone, HeadID: abandoned}, nil
 		}
-	}
-	target, ok := newestLiveSnapshot(inv)
-	if !ok {
-		return nil, fmt.Errorf("lode: dataset %s has no committed parent behind abandoned head %s: %w", inv.DatasetID, abandoned, lode.ErrNoSnapshots)
-	}
-	if !cfg.dryRun {
+		staged, sErr := datasetscan.ProbeStaged(ctx, store, inv.DatasetID, abandoned, inv.Flat)
+		if sErr != nil && !errors.Is(sErr, lode.ErrNotFound) {
+			return nil, sErr
+		}
+		if sErr == nil {
+			errs.IgnoreError(deleteIgnoreAbsent(ctx, store, abortKey))
+			if err := completeStagedCommit(ctx, store, inv.Grammar, inv.DatasetID, staged); err != nil {
+				return nil, err
+			}
+			return &RecoveryReport{
+				DatasetID:      inv.DatasetID,
+				Action:         RecoveryCompletedStaged,
+				PreviousHeadID: abandoned,
+				HeadID:         abandoned,
+			}, nil
+		}
 		pointer := inv.Grammar.LatestPointerPath(string(inv.DatasetID))
 		if err := store.CompareAndSwap(ctx, pointer, string(abandoned), string(target)); err != nil {
 			return nil, err
@@ -164,14 +187,104 @@ func putAbortFence(ctx context.Context, store lode.Store, abortKey string, ds lo
 	return nil
 }
 
-func newestLiveSnapshot(inv *datasetscan.Inventory) (lode.SnapshotID, bool) {
+func resolveRecoveryTarget(
+	inv *datasetscan.Inventory,
+	explicit lode.SnapshotID,
+	emptyDetail string,
+) (lode.SnapshotID, error) {
 	if len(inv.Live) == 0 {
-		return "", false
+		return "", fmt.Errorf("lode: dataset %s %s: %w", inv.DatasetID, emptyDetail, lode.ErrNoSnapshots)
 	}
-	ids := make([]lode.SnapshotID, 0, len(inv.Live))
+	tips, segRoot, hasChild, err := analyzeLiveLineage(inv)
+	if err != nil {
+		return "", err
+	}
+	if explicit != "" {
+		if _, ok := inv.Live[explicit]; !ok {
+			return "", fmt.Errorf("lode: target head %s of dataset %s: %w", explicit, inv.DatasetID, lode.ErrNotFound)
+		}
+		if hasChild[explicit] {
+			return "", validate.Argument("WithTargetHead: snapshot %s has live descendant commits", explicit)
+		}
+		return explicit, nil
+	}
+	return selectUniqueLineageTip(inv, tips, segRoot)
+}
+
+func analyzeLiveLineage(
+	inv *datasetscan.Inventory,
+) (tips []lode.SnapshotID, segRoot map[lode.SnapshotID]lode.SnapshotID, hasChild map[lode.SnapshotID]bool, err error) {
+	hasChild = make(map[lode.SnapshotID]bool, len(inv.Live))
+	for _, m := range inv.Live {
+		if m.ParentSnapshotID != "" {
+			if _, liveParent := inv.Live[m.ParentSnapshotID]; liveParent {
+				hasChild[m.ParentSnapshotID] = true
+			}
+		}
+	}
+	segRoot = make(map[lode.SnapshotID]lode.SnapshotID, len(inv.Live))
 	for id := range inv.Live {
-		ids = append(ids, id)
+		root, cErr := findSegmentRoot(inv, id)
+		if cErr != nil {
+			return nil, nil, nil, cErr
+		}
+		segRoot[id] = root
+		if !hasChild[id] {
+			tips = append(tips, id)
+		}
 	}
-	slices.Sort(ids)
-	return ids[len(ids)-1], true
+	slices.Sort(tips)
+	return tips, segRoot, hasChild, nil
+}
+
+func findSegmentRoot(inv *datasetscan.Inventory, start lode.SnapshotID) (lode.SnapshotID, error) {
+	seen := make(map[lode.SnapshotID]struct{})
+	cur := start
+	for {
+		if _, dup := seen[cur]; dup {
+			return "", fmt.Errorf("lode: dataset %s has parent cycle at %s: %w", inv.DatasetID, cur, lode.ErrManifestInvalid)
+		}
+		seen[cur] = struct{}{}
+		parent := inv.Live[cur].ParentSnapshotID
+		if parent == "" {
+			return cur, nil
+		}
+		if _, ok := inv.Live[parent]; !ok {
+			return cur, nil
+		}
+		cur = parent
+	}
+}
+
+func selectUniqueLineageTip(
+	inv *datasetscan.Inventory,
+	tips []lode.SnapshotID,
+	segRoot map[lode.SnapshotID]lode.SnapshotID,
+) (lode.SnapshotID, error) {
+	if len(tips) == 1 {
+		return tips[0], nil
+	}
+	genesisTips := 0
+	postTombstone := 0
+	for _, t := range tips {
+		rootParent := inv.Live[segRoot[t]].ParentSnapshotID
+		if rootParent == "" {
+			genesisTips++
+		} else if _, tomb := inv.Tombstones[rootParent]; tomb {
+			postTombstone++
+		}
+	}
+	candidates := tips
+	if postTombstone > 0 && genesisTips == 1 {
+		candidates = make([]lode.SnapshotID, 0, len(tips)-1)
+		for _, t := range tips {
+			if inv.Live[segRoot[t]].ParentSnapshotID != "" {
+				candidates = append(candidates, t)
+			}
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	return "", fmt.Errorf("lode: dataset %s has ambiguous candidate heads %v; pass maintain.WithTargetHead: %w", inv.DatasetID, candidates, lode.ErrHeadUncommitted)
 }

@@ -439,28 +439,9 @@ func (d *dataset) Manifests(ctx context.Context, partition PartitionPath, opts M
 			yield(LoadedManifest{}, fmt.Errorf("lode: Manifests partition %q: %w", partition.path, ErrNotPartitioned))
 			return
 		}
-		if err := d.history.CheckLive(ctx); err != nil {
+		if err := d.verifyLiveAndIndexComplete(ctx, partition.path != "" && opts.RequireComplete); err != nil {
 			yield(LoadedManifest{}, err)
 			return
-		}
-		if partition.path != "" && opts.RequireComplete {
-			if err := d.refreshIndexComplete(ctx); err != nil {
-				yield(LoadedManifest{}, err)
-				return
-			}
-			if !d.indexComplete {
-				committed, err := d.history.HasCommitted(ctx)
-				if err != nil {
-					yield(LoadedManifest{}, err)
-					return
-				}
-				if !committed {
-					yield(LoadedManifest{}, ErrNotFound)
-					return
-				}
-				yield(LoadedManifest{}, fmt.Errorf("lode: dataset %s: %w", d.id, ErrIndexIncomplete))
-				return
-			}
 		}
 		listing, err := d.listManifests(ctx, d.layout.snapshotsPrefixForPartition(d.id, partition.path), partition.path)
 		if err != nil {

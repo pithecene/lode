@@ -3,12 +3,13 @@ package maintain
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetlayout"
@@ -23,11 +24,17 @@ import (
 // 1.2.0) to format 1.3.0 publication semantics ("index-first-v1" on Hive
 // layouts, "canonical-v1" on unpartitioned layouts).
 //
+// Operational precondition: pre-1.3.0 writer and retention binaries cache
+// dataset settings after opening and MUST be stopped and excluded from further
+// writes before migrating a dataset in place (or migrate into a new dataset
+// namespace where operational exclusion cannot be guaranteed).
+//
 // On Hive datasets, MigrateIndexFirst settles interrupted expiries, promotes
 // pre-canonical partition manifests to canonical segments/<id>/manifest.json
 // paths, backfills missing lode-partition-ref@1.0.0 reference objects, verifies
 // no incompatible pre-1.3.0 commit occurred concurrently, commits an activation
-// snapshot setting partition_index="complete", and persists index-complete.json.
+// snapshot setting partition_index="complete" through Lode's shared snapshot
+// history engine, and persists index-complete.json.
 func MigrateIndexFirst[S lode.Store](
 	ctx context.Context,
 	factory lode.Factory[S],
@@ -58,7 +65,7 @@ func scanForMigration(
 	id lode.DatasetID,
 	cfg config,
 ) (*datasetscan.Inventory, error) {
-	inv, err := datasetscan.Scan(ctx, store, id, cfg.flat)
+	inv, err := datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +76,7 @@ func scanForMigration(
 		if err := completeStagedCommit(ctx, store, inv.Grammar, id, inv.StagedHead); err != nil {
 			return nil, err
 		}
-		inv, err = datasetscan.Scan(ctx, store, id, cfg.flat)
+		inv, err = datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +173,7 @@ func migrateHive(
 	if err != nil {
 		return rep, err
 	}
-	if err := repairHiveHistory(ctx, store, inv, cfg.dryRun, rep); err != nil {
+	if err := repairHiveHistory(ctx, store, inv, cfg, rep); err != nil {
 		return rep, err
 	}
 	head := inv.HeadManifest
@@ -210,13 +217,13 @@ func repairHiveHistory(
 	ctx context.Context,
 	store lode.Store,
 	inv *datasetscan.Inventory,
-	dryRun bool,
+	cfg config,
 	rep *MigrationReport,
 ) error {
-	if err := promotePreCanonical(ctx, store, inv, dryRun, rep); err != nil {
+	if err := promotePreCanonical(ctx, store, inv, cfg, rep); err != nil {
 		return err
 	}
-	return backfillReferences(ctx, store, inv, dryRun, rep)
+	return backfillReferences(ctx, store, inv, cfg, rep)
 }
 
 func activateHiveIndex(
@@ -228,6 +235,14 @@ func activateHiveIndex(
 	codecDesc string,
 	rep *MigrationReport,
 ) (*MigrationReport, error) {
+	head := inv.HeadManifest
+	if isHeadAlreadyIndexComplete(head, rep) {
+		if err := writeIndexCompleteMarker(ctx, store, inv.Grammar, inv.DatasetID, head.SnapshotID); err != nil {
+			return rep, err
+		}
+		rep.HeadID = head.SnapshotID
+		return rep, nil
+	}
 	actID, err := commitActivation(ctx, store, inv, cfg, keys, codecDesc)
 	if err != nil {
 		return rep, err
@@ -240,79 +255,116 @@ func activateHiveIndex(
 	return rep, nil
 }
 
-func isHiveAlreadyComplete(inv *datasetscan.Inventory, head *lode.Manifest, rep *MigrationReport) bool {
+func isHeadAlreadyIndexComplete(head *lode.Manifest, rep *MigrationReport) bool {
 	return head.FormatVersion == "1.3.0" &&
 		head.PublicationProtocol == lode.PublicationProtocolIndexFirst &&
 		head.PartitionIndex == lode.PartitionIndexComplete &&
-		inv.IndexMarkerValid &&
 		rep.PromotedManifests == 0 &&
 		rep.BackfilledReferences == 0 &&
 		len(rep.SettledSnapshots) == 0
 }
 
-type fencedRepair struct {
-	targetKey string
-	payload   []byte
-	live      func(context.Context) (bool, error)
+func isHiveAlreadyComplete(inv *datasetscan.Inventory, head *lode.Manifest, rep *MigrationReport) bool {
+	return inv.IndexMarkerValid && isHeadAlreadyIndexComplete(head, rep)
 }
 
-func applyFencedRepairs[T any](
+type keyPayload struct {
+	key     string
+	payload []byte
+}
+
+type fencedBatch struct {
+	targets []keyPayload
+	live    func(context.Context) (bool, error)
+}
+
+func applyFencedBatches[T any](
 	ctx context.Context,
 	store lode.Store,
+	pointerKey string,
+	concurrency int,
 	items []T,
 	dryRun bool,
-	prepare func(T) (fencedRepair, error),
+	prepare func(T) (fencedBatch, error),
 ) (int, error) {
 	if dryRun {
-		return len(items), nil
-	}
-	written := 0
-	for _, item := range items {
-		r, err := prepare(item)
-		if err != nil {
-			return written, err
-		}
-		ok, err := r.live(ctx)
-		if err != nil {
-			return written, err
-		}
-		if !ok {
-			continue
-		}
-		if err := putIdempotent(ctx, store, r.targetKey, r.payload); err != nil {
-			return written, err
-		}
-		stillOk, err := r.live(ctx)
-		if err != nil {
-			return written, err
-		}
-		if !stillOk {
-			if err := deleteIgnoreAbsent(ctx, store, r.targetKey); err != nil {
-				return written, err
+		total := 0
+		for _, item := range items {
+			b, err := prepare(item)
+			if err != nil {
+				return 0, err
 			}
-			continue
+			total += len(b.targets)
 		}
-		written++
+		return total, nil
 	}
-	return written, nil
+	var written atomic.Int64
+	err := datasetscan.RunParallel(ctx, concurrency, items, func(wCtx context.Context, _ int, item T) error {
+		n, bErr := writeFencedBatch(wCtx, store, pointerKey, item, prepare)
+		written.Add(int64(n))
+		return bErr
+	})
+	return int(written.Load()), err
+}
+
+func writeFencedBatch[T any](
+	ctx context.Context,
+	store lode.Store,
+	pointerKey string,
+	item T,
+	prepare func(T) (fencedBatch, error),
+) (int, error) {
+	b, err := prepare(item)
+	if err != nil {
+		return 0, err
+	}
+	ok, err := b.live(ctx)
+	if err != nil || !ok {
+		return 0, err
+	}
+	writtenKeys := make([]string, 0, len(b.targets))
+	var putErr error
+	for _, t := range b.targets {
+		writtenKeys = append(writtenKeys, t.key)
+		if err := putIdempotent(ctx, store, t.key, t.payload); err != nil {
+			putErr = err
+			break
+		}
+	}
+	if rErr := reconcileMaintainRemoval(ctx, store, pointerKey, writtenKeys, putErr); rErr != nil {
+		return 0, rErr
+	}
+	stillOk, err := b.live(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !stillOk {
+		for _, k := range writtenKeys {
+			if dErr := deleteIgnoreAbsent(ctx, store, k); dErr != nil {
+				return 0, dErr
+			}
+		}
+		return 0, nil
+	}
+	return len(b.targets), nil
 }
 
 func promotePreCanonical(
 	ctx context.Context,
 	store lode.Store,
 	inv *datasetscan.Inventory,
-	dryRun bool,
+	cfg config,
 	rep *MigrationReport,
 ) error {
 	ds := string(inv.DatasetID)
-	n, err := applyFencedRepairs(ctx, store, inv.PreCanonical, dryRun, func(pc datasetscan.PreCanonical) (fencedRepair, error) {
+	pointer := inv.Grammar.LatestPointerPath(ds)
+	n, err := applyFencedBatches(ctx, store, pointer, cfg.concurrency, inv.PreCanonical, cfg.dryRun, func(pc datasetscan.PreCanonical) (fencedBatch, error) {
 		tombKey := inv.Grammar.TombstonePath(ds, string(pc.ID))
-		return fencedRepair{
-			targetKey: inv.Grammar.ManifestPath(ds, string(pc.ID)),
-			payload:   pc.RawBytes,
-			live: func(ctx context.Context) (bool, error) {
-				expired, err := store.Exists(ctx, tombKey)
-				return !expired, err
+		return fencedBatch{
+			targets: []keyPayload{{key: inv.Grammar.ManifestPath(ds, string(pc.ID)), payload: pc.RawBytes}},
+			live: func(c context.Context) (bool, error) {
+				expired, eErr := store.Exists(c, tombKey)
+				return !expired, eErr
 			},
 		}, nil
 	})
@@ -320,24 +372,53 @@ func promotePreCanonical(
 	return err
 }
 
+type snapMissingRefs struct {
+	id    lode.SnapshotID
+	parts []string
+}
+
+func groupMissingRefs(missing []datasetscan.MissingRef) []snapMissingRefs {
+	bySnap := make(map[lode.SnapshotID][]string)
+	for _, mr := range missing {
+		bySnap[mr.SnapshotID] = append(bySnap[mr.SnapshotID], mr.Partition)
+	}
+	out := make([]snapMissingRefs, 0, len(bySnap))
+	for id, parts := range bySnap {
+		slices.Sort(parts)
+		out = append(out, snapMissingRefs{id: id, parts: parts})
+	}
+	slices.SortFunc(out, func(a, b snapMissingRefs) int {
+		return strings.Compare(string(a.id), string(b.id))
+	})
+	return out
+}
+
 func backfillReferences(
 	ctx context.Context,
 	store lode.Store,
 	inv *datasetscan.Inventory,
-	dryRun bool,
+	cfg config,
 	rep *MigrationReport,
 ) error {
 	ds := string(inv.DatasetID)
-	n, err := applyFencedRepairs(ctx, store, inv.MissingRefs, dryRun, func(mr datasetscan.MissingRef) (fencedRepair, error) {
-		refBytes, err := partref.EncodeReference(ds, string(mr.SnapshotID), mr.Partition)
-		if err != nil {
-			return fencedRepair{}, err
+	pointer := inv.Grammar.LatestPointerPath(ds)
+	grouped := groupMissingRefs(inv.MissingRefs)
+	n, err := applyFencedBatches(ctx, store, pointer, cfg.concurrency, grouped, cfg.dryRun, func(sr snapMissingRefs) (fencedBatch, error) {
+		targets := make([]keyPayload, 0, len(sr.parts))
+		for _, part := range sr.parts {
+			refBytes, rErr := partref.EncodeReference(ds, string(sr.id), part)
+			if rErr != nil {
+				return fencedBatch{}, rErr
+			}
+			targets = append(targets, keyPayload{
+				key:     inv.Grammar.ReferencePathInPartition(ds, string(sr.id), part),
+				payload: refBytes,
+			})
 		}
-		canonKey := inv.Grammar.ManifestPath(ds, string(mr.SnapshotID))
-		return fencedRepair{
-			targetKey: inv.Grammar.ReferencePathInPartition(ds, string(mr.SnapshotID), mr.Partition),
-			payload:   refBytes,
-			live:      func(ctx context.Context) (bool, error) { return store.Exists(ctx, canonKey) },
+		canonKey := inv.Grammar.ManifestPath(ds, string(sr.id))
+		return fencedBatch{
+			targets: targets,
+			live:    func(c context.Context) (bool, error) { return store.Exists(c, canonKey) },
 		}, nil
 	})
 	rep.BackfilledReferences += n
@@ -372,6 +453,81 @@ func extractKeysFromPartition(part string) ([]string, error) {
 	return keys, nil
 }
 
+var activationHistoryErrors = history.Errors{
+	NotFound:         lode.ErrNotFound,
+	NoSnapshots:      lode.ErrNoSnapshots,
+	SnapshotConflict: lode.ErrSnapshotConflict,
+	HeadUncommitted:  lode.ErrHeadUncommitted,
+	Removed:          lode.ErrRemoved,
+	PathExists:       lode.ErrPathExists,
+}
+
+type activationKind struct {
+	ds    lode.DatasetID
+	g     datasetlayout.Grammar
+	other datasetlayout.Grammar
+	store lode.Store
+}
+
+func newActivationKind(inv *datasetscan.Inventory, store lode.Store) activationKind {
+	return activationKind{
+		ds:    inv.DatasetID,
+		g:     inv.Grammar,
+		other: datasetlayout.NewGrammar(inv.Flat, !inv.Partitioned),
+		store: store,
+	}
+}
+
+func (k activationKind) SnapshotsPrefix() string { return k.g.SnapshotsPrefix(string(k.ds)) }
+func (k activationKind) ManifestPath(id lode.SnapshotID) string {
+	return k.g.ManifestPath(string(k.ds), string(id))
+}
+
+func (k activationKind) ParseManifest(p string) (lode.SnapshotID, bool) {
+	sp, ok := k.g.Parse(p)
+	if !ok || sp.Dataset != string(k.ds) || sp.Kind != datasetlayout.ManifestLeaf || sp.Snapshot == "" {
+		return "", false
+	}
+	return lode.SnapshotID(sp.Snapshot), true
+}
+
+func (k activationKind) Decode(id lode.SnapshotID, r io.Reader) (*lode.Manifest, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("lode: failed to read manifest %s: %w", id, err)
+	}
+	return datasetscan.DecodeManifestBytes(raw, k.ds, id)
+}
+
+func (k activationKind) AlternateAncestorPath(id lode.SnapshotID) string {
+	return k.other.ManifestPath(string(k.ds), string(id))
+}
+
+func (activationKind) ParentID(m *lode.Manifest) lode.SnapshotID { return m.ParentSnapshotID }
+
+func (k activationKind) NotExpired(ctx context.Context, id lode.SnapshotID) (bool, error) {
+	expired, err := k.store.Exists(ctx, k.g.TombstonePath(string(k.ds), string(id)))
+	if err != nil || !expired {
+		return !expired, err
+	}
+	return k.store.Exists(ctx, k.ManifestPath(id))
+}
+
+func (k activationKind) StagedPath(id lode.SnapshotID) string {
+	return k.g.StagedManifestPath(string(k.ds), string(id))
+}
+
+func (k activationKind) StagedAttemptPath(id lode.SnapshotID, attempt int) string {
+	return k.g.StagedAttemptPath(string(k.ds), string(id), attempt)
+}
+
+func (activationKind) StagesCommit(string) bool { return true }
+
+var (
+	_ history.Kind[lode.SnapshotID, lode.Manifest] = activationKind{}
+	_ history.AttemptStager[lode.SnapshotID]       = activationKind{}
+)
+
 func commitActivation(
 	ctx context.Context,
 	store lode.Store,
@@ -385,59 +541,41 @@ func commitActivation(
 	if err != nil {
 		return "", err
 	}
+	kind := newActivationKind(inv, store)
+	h := history.New(store, kind, inv.Grammar.LatestPointerPath(string(inv.DatasetID)), "manifest", activationHistoryErrors)
+	canonical := kind.ManifestPath(actID)
+
 	var lastBlobParent lode.SnapshotID
 	var blobObjs []lode.ObjectRef
 	var blobKey string
-	for attempt := 0; ; attempt++ {
+	blobAttempt := 0
+	loopErr := h.CommitLoop(ctx, &cfg.retry, func() error {
 		curHead, headManifest, vErr := verifyLineageSince(ctx, store, inv)
 		if vErr != nil {
-			cleanupFailedActivation(ctx, store, inv, actID, attempt-1, blobKey)
-			return "", vErr
+			return vErr
 		}
 		if headManifest.Codec == "" && curHead != lastBlobParent {
 			if blobKey != "" {
-				cleanupFailedActivation(ctx, store, inv, actID, attempt-1, blobKey)
-				actID = lode.SnapshotID(history.NewID())
+				errs.IgnoreError(deleteIgnoreAbsent(ctx, store, blobKey))
 			}
 			var bErr error
-			blobObjs, blobKey, bErr = stageActivationBlob(ctx, store, inv, headManifest, actID)
+			blobObjs, blobKey, bErr = stageActivationBlob(ctx, store, inv, headManifest, actID, blobAttempt)
 			if bErr != nil {
-				return "", bErr
+				return bErr
 			}
+			blobAttempt++
 			lastBlobParent = curHead
 		}
-		raw, mErr := buildActivationBytes(inv, headManifest, actID, curHead, hiveKeys, codecDesc, blobObjs, meta)
-		if mErr != nil {
-			cleanupFailedActivation(ctx, store, inv, actID, attempt-1, blobKey)
-			return "", mErr
+		m := buildActivationManifest(inv, headManifest, actID, curHead, hiveKeys, codecDesc, blobObjs, meta)
+		return h.Advance(ctx, string(curHead), actID, &m, []string{canonical})
+	})
+	if loopErr != nil {
+		if blobKey != "" && !errors.Is(loopErr, history.ErrManifestUncertain) {
+			errs.IgnoreError(deleteIgnoreAbsent(ctx, store, blobKey))
 		}
-		stagedKey := inv.Grammar.StagedAttemptPath(string(inv.DatasetID), string(actID), attempt)
-		if err := putIdempotent(ctx, store, stagedKey, raw); err != nil {
-			cleanupFailedActivation(ctx, store, inv, actID, attempt-1, blobKey)
-			return "", err
-		}
-		casErr := store.CompareAndSwap(ctx, inv.Grammar.LatestPointerPath(string(inv.DatasetID)), string(curHead), string(actID))
-		if casErr == nil {
-			staged := &datasetscan.StagedPending{ID: actID, HighestSlot: attempt, RawBytes: raw}
-			return actID, finishActivationCommit(ctx, store, inv.Grammar, inv.DatasetID, staged)
-		}
-		applied, uncertain, recErr := reconcileActivationCAS(ctx, store, inv, actID, curHead, casErr)
-		if applied {
-			staged := &datasetscan.StagedPending{ID: actID, HighestSlot: attempt, RawBytes: raw}
-			return actID, finishActivationCommit(ctx, store, inv.Grammar, inv.DatasetID, staged)
-		}
-		if uncertain {
-			return "", recErr
-		}
-		if !errors.Is(casErr, lode.ErrSnapshotConflict) || attempt >= cfg.retry.MaxAttempts() {
-			cleanupFailedActivation(ctx, store, inv, actID, attempt, blobKey)
-			return "", casErr
-		}
-		if err := cfg.retry.Backoff(ctx, attempt+1); err != nil {
-			cleanupFailedActivation(ctx, store, inv, actID, attempt, blobKey)
-			return "", fmt.Errorf("retry backoff canceled: %w", err)
-		}
+		return "", loopErr
 	}
+	return actID, nil
 }
 
 func stageActivationBlob(
@@ -446,6 +584,7 @@ func stageActivationBlob(
 	inv *datasetscan.Inventory,
 	head *lode.Manifest,
 	actID lode.SnapshotID,
+	attempt int,
 ) ([]lode.ObjectRef, string, error) {
 	if len(head.Objects) != 1 {
 		return nil, "", fmt.Errorf("lode: blob head %s must have 1 object, got %d: %w", head.SnapshotID, len(head.Objects), lode.ErrManifestInvalid)
@@ -455,77 +594,16 @@ func stageActivationBlob(
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to read head blob %s: %w", src.Path, err)
 	}
-	dstKey := inv.Grammar.DataFilePath(string(inv.DatasetID), string(actID), "", path.Base(src.Path))
+	leaf := path.Base(src.Path)
+	if attempt > 0 {
+		leaf = fmt.Sprintf("attempt-%d-%s", attempt, leaf)
+	}
+	dstKey := inv.Grammar.DataFilePath(string(inv.DatasetID), string(actID), "", leaf)
 	if err := putIdempotent(ctx, store, dstKey, raw); err != nil {
 		return nil, "", err
 	}
 	ref := lode.ObjectRef{Path: dstKey, SizeBytes: int64(len(raw)), Checksum: src.Checksum}
 	return []lode.ObjectRef{ref}, dstKey, nil
-}
-
-func cleanupFailedActivation(
-	ctx context.Context,
-	store lode.Store,
-	inv *datasetscan.Inventory,
-	actID lode.SnapshotID,
-	highestSlot int,
-	blobKey string,
-) {
-	if highestSlot >= 0 {
-		errs.IgnoreError(deleteStagedDescending(ctx, store, inv.Grammar, inv.DatasetID, &datasetscan.StagedPending{ID: actID, HighestSlot: highestSlot}))
-	}
-	if blobKey != "" {
-		errs.IgnoreError(deleteIgnoreAbsent(ctx, store, blobKey))
-	}
-}
-
-func reconcileActivationCAS(
-	ctx context.Context,
-	store lode.Store,
-	inv *datasetscan.Inventory,
-	actID, expected lode.SnapshotID,
-	casErr error,
-) (applied, uncertain bool, err error) {
-	pointer := inv.Grammar.LatestPointerPath(string(inv.DatasetID))
-	observed, hasPtr, rErr := datasetscan.ReadLatest(ctx, store, pointer)
-	if rErr != nil {
-		if errors.Is(rErr, lode.ErrRemoved) {
-			return false, false, rErr
-		}
-		return false, true, errors.Join(casErr, rErr)
-	}
-	if !hasPtr || observed == expected {
-		return false, false, casErr
-	}
-	if observed == actID {
-		return true, false, nil
-	}
-	return walkActivationAncestry(ctx, store, inv, observed, actID, expected, casErr)
-}
-
-func walkActivationAncestry(
-	ctx context.Context,
-	store lode.Store,
-	inv *datasetscan.Inventory,
-	observed, actID, expected lode.SnapshotID,
-	casErr error,
-) (applied, uncertain bool, err error) {
-	seen := make(map[lode.SnapshotID]struct{})
-	for cur := observed; cur != expected && cur != ""; {
-		if cur == actID {
-			return true, false, nil
-		}
-		if _, dup := seen[cur]; dup {
-			return false, true, errors.Join(casErr, fmt.Errorf("lode: snapshot ancestry repeats %s", cur))
-		}
-		seen[cur] = struct{}{}
-		m, lErr := loadManifestOrStaged(ctx, store, inv, cur)
-		if lErr != nil {
-			return false, true, errors.Join(casErr, lErr)
-		}
-		cur = m.ParentSnapshotID
-	}
-	return false, false, casErr
 }
 
 func probeCanonicalOrStaged(
@@ -548,30 +626,6 @@ func probeCanonicalOrStaged(
 		return nil, nil, sErr
 	}
 	return staged.Manifest, staged, nil
-}
-
-func loadManifestOrStaged(
-	ctx context.Context,
-	store lode.Store,
-	inv *datasetscan.Inventory,
-	id lode.SnapshotID,
-) (*lode.Manifest, error) {
-	m, _, err := probeCanonicalOrStaged(ctx, store, inv, id)
-	return m, err
-}
-
-func finishActivationCommit(
-	ctx context.Context,
-	store lode.Store,
-	g datasetlayout.Grammar,
-	ds lode.DatasetID,
-	staged *datasetscan.StagedPending,
-) error {
-	canonKey := g.ManifestPath(string(ds), string(staged.ID))
-	if err := putIdempotent(ctx, store, canonKey, staged.RawBytes); err != nil {
-		return err
-	}
-	return deleteStagedDescending(ctx, store, g, ds, staged)
 }
 
 func verifyLineageSince(
@@ -641,7 +695,7 @@ func activationProtocol(partitioned bool) string {
 	return lode.PublicationProtocolCanonical
 }
 
-func buildActivationBytes(
+func buildActivationManifest(
 	inv *datasetscan.Inventory,
 	base *lode.Manifest,
 	actID, parentID lode.SnapshotID,
@@ -649,7 +703,7 @@ func buildActivationBytes(
 	codecDesc string,
 	objs []lode.ObjectRef,
 	meta lode.Metadata,
-) ([]byte, error) {
+) lode.Manifest {
 	if objs == nil {
 		objs = []lode.ObjectRef{}
 	}
@@ -679,11 +733,7 @@ func buildActivationBytes(
 		m.PartitionKeys = slices.Clone(hiveKeys)
 		m.PartitionIndex = lode.PartitionIndexComplete
 	}
-	data, err := json.Marshal(m)
-	if err != nil {
-		return nil, fmt.Errorf("lode: failed to marshal activation manifest: %w", err)
-	}
-	return data, nil
+	return m
 }
 
 func writeIndexCompleteMarker(
@@ -697,9 +747,10 @@ func writeIndexCompleteMarker(
 	if err != nil {
 		return err
 	}
-	err = store.Put(ctx, g.IndexCompletePath(string(ds)), bytes.NewReader(data))
-	if errors.Is(err, lode.ErrPathExists) {
-		return nil
+	markerKey := g.IndexCompletePath(string(ds))
+	putErr := store.Put(ctx, markerKey, bytes.NewReader(data))
+	if errors.Is(putErr, lode.ErrPathExists) {
+		putErr = nil
 	}
-	return err
+	return reconcileMaintainRemoval(ctx, store, g.LatestPointerPath(string(ds)), []string{markerKey}, putErr)
 }

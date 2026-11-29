@@ -16,10 +16,9 @@ import (
 )
 
 const (
-	blobFile               = "blob"
-	dataFile               = "data"
-	maxCommitAge           = 15 * time.Minute
-	defaultAbortCheckAfter = time.Minute
+	blobFile     = "blob"
+	dataFile     = "data"
+	maxCommitAge = 15 * time.Minute
 )
 
 type pendingSnapshot struct {
@@ -92,14 +91,14 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		}
 		return nil, err
 	}
-	if err := d.reconcileAbortedAfterPublish(ctx, p, canonical); err != nil {
-		return nil, err
-	}
-	if d.layout.supportsPartitions() && !d.indexComplete && manifest.PartitionIndex == PartitionIndexComplete {
+	if d.layout.supportsPartitions() && !d.indexComplete.Load() && manifest.PartitionIndex == PartitionIndexComplete {
 		if err := d.persistIndexComplete(ctx, p.id, manifest.CreatedAt, true); err != nil {
 			return nil, err
 		}
-		d.indexComplete = true
+		d.indexComplete.Store(true)
+	}
+	if manifest.PartitionIndex == PartitionIndexComplete {
+		d.rememberCompleteHead(p.id)
 	}
 	d.verifiedHead = p.id
 	return &Snapshot{ID: p.id, Manifest: manifest}, nil
@@ -109,12 +108,12 @@ func (d *writer) ensureIndexComplete(ctx context.Context) error {
 	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check must precede conditional restoration
 		return err
 	}
-	if d.indexComplete || d.completeHead == nil {
+	if d.indexComplete.Load() || d.completeHead == nil {
 		return nil
 	}
 	err := d.persistIndexComplete(ctx, d.completeHead.SnapshotID, d.completeHead.CreatedAt, false)
 	if err == nil {
-		d.indexComplete = true
+		d.indexComplete.Store(true)
 	}
 	return err
 }
@@ -165,47 +164,11 @@ func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m 
 	return nil
 }
 
-func (d *writer) abortThreshold() time.Duration {
-	if d.abortCheckAfter != nil {
-		return *d.abortCheckAfter
-	}
-	return defaultAbortCheckAfter
-}
-
-func (d *writer) checkCommitLive(ctx context.Context, p *pendingSnapshot) error {
-	elapsed := time.Since(p.startedAt)
-	if elapsed > maxCommitAge {
+func (d *writer) checkCommitLive(_ context.Context, p *pendingSnapshot) error {
+	if time.Since(p.startedAt) > maxCommitAge {
 		return fmt.Errorf("lode: commit %s exceeded maximum commit lifetime %s", p.id, maxCommitAge)
 	}
-	if elapsed < d.abortThreshold() {
-		return nil
-	}
-	aborted, err := d.store.Exists(ctx, d.layout.abortedPath(d.id, p.id))
-	if err != nil {
-		return fmt.Errorf("failed to check commit abort fence: %w", err)
-	}
-	if aborted {
-		return fmt.Errorf("lode: commit %s was aborted by sweep", p.id)
-	}
 	return nil
-}
-
-func (d *writer) reconcileAbortedAfterPublish(ctx context.Context, p *pendingSnapshot, canonical string) error {
-	if time.Since(p.startedAt) < d.abortThreshold() {
-		return nil
-	}
-	aborted, err := d.store.Exists(ctx, d.layout.abortedPath(d.id, p.id))
-	if err != nil {
-		return fmt.Errorf("failed to verify commit abort fence after publication: %w", err)
-	}
-	if !aborted {
-		return nil
-	}
-	d.history.Forget()
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamCleanupTimeout)
-	defer cancel()
-	errs.IgnoreError(d.store.Delete(cleanupCtx, canonical))
-	return fmt.Errorf("lode: commit %s was aborted by sweep", p.id)
 }
 
 func (d *writer) persistIndexComplete(ctx context.Context, id SnapshotID, at time.Time, ownManifest bool) error {
@@ -310,7 +273,7 @@ func (d *writer) manifest(p *pendingSnapshot, parent SnapshotID) *Manifest {
 		MaxTimestamp:     p.timestamps.max,
 	}
 	d.settings().record(m)
-	if d.layout.supportsPartitions() && (parent == "" || d.indexComplete) {
+	if d.layout.supportsPartitions() && (parent == "" || d.indexComplete.Load()) {
 		m.PartitionIndex = PartitionIndexComplete
 	}
 	return m

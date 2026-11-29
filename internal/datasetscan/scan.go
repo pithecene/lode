@@ -11,6 +11,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetlayout"
@@ -112,6 +113,7 @@ type Inventory struct {
 	StagedHead         *StagedPending
 	IndexMarkerPresent bool
 	IndexMarkerValid   bool
+	IndexMarkerThrough lode.SnapshotID
 	Canonical          map[lode.SnapshotID]*lode.Manifest
 	PreCanonical       []PreCanonical
 	Live               map[lode.SnapshotID]*lode.Manifest
@@ -126,10 +128,23 @@ type Inventory struct {
 	FormatVersions     []string
 	Protocols          []string
 	Issues             []Issue
+
+	mu          sync.Mutex
+	concurrency int
 }
 
-// Scan inspects dataset id in store without writing to storage.
+// Scan inspects dataset id in store without writing to storage using
+// DefaultConcurrency.
 func Scan(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool) (*Inventory, error) {
+	return ScanWithConcurrency(ctx, store, id, flat, DefaultConcurrency)
+}
+
+// ScanWithConcurrency inspects dataset id in store using up to concurrency
+// bounded worker goroutines for object reads.
+func ScanWithConcurrency(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool, concurrency int) (*Inventory, error) {
+	if concurrency <= 0 {
+		concurrency = DefaultConcurrency
+	}
 	unpart := datasetlayout.NewGrammar(flat, false)
 	headID, hasPointer, err := ReadLatest(ctx, store, unpart.LatestPointerPath(string(id)))
 	if err != nil {
@@ -155,6 +170,7 @@ func Scan(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat b
 		LegacyPartManifest: make(map[lode.SnapshotID][]string),
 		DataBySnap:         make(map[lode.SnapshotID][]string),
 		Tombstones:         make(map[lode.SnapshotID]Tombstone),
+		concurrency:        concurrency,
 	}
 	if err := inv.collect(ctx, store, keys, hasPointer); err != nil {
 		return nil, err
@@ -230,7 +246,23 @@ func (inv *Inventory) finishCollect(ctx context.Context, store lode.ObjectStore,
 		return err
 	}
 	inv.computeCompletenessAndOrphans(keys, contradicted)
+	inv.checkProtocolRegression()
 	return nil
+}
+
+type scanTaskKind uint8
+
+const (
+	taskTombstone scanTaskKind = iota
+	taskCanonical
+	taskReference
+)
+
+type scanTask struct {
+	kind scanTaskKind
+	key  string
+	id   lode.SnapshotID
+	part string
 }
 
 func (inv *Inventory) classifyKeys(
@@ -243,22 +275,35 @@ func (inv *Inventory) classifyKeys(
 	stagedPref := inv.Grammar.StagedPrefix(ds)
 	partManifests := make(map[lode.SnapshotID][]string)
 	stagedSet := make(map[lode.SnapshotID]struct{})
+	var tasks []scanTask
 
 	for _, k := range keys {
 		if id, ok := parseTombstoneKey(k, tombPref); ok {
-			if err := inv.loadTombstone(ctx, store, k, id); err != nil {
-				return nil, nil, err
-			}
+			tasks = append(tasks, scanTask{kind: taskTombstone, key: k, id: id})
 			continue
 		}
 		if sid := parseStagedKey(k, stagedPref); sid != "" {
 			stagedSet[lode.SnapshotID(sid)] = struct{}{}
 			continue
 		}
-		if err := inv.classifyGrammarKey(ctx, store, k, partManifests); err != nil {
-			return nil, nil, err
+		if t, hasTask := inv.indexGrammarKey(k, partManifests); hasTask {
+			tasks = append(tasks, t)
 		}
 	}
+	err := RunParallel(ctx, inv.concurrency, tasks, func(wCtx context.Context, _ int, t scanTask) error {
+		switch t.kind {
+		case taskTombstone:
+			return inv.loadTombstone(wCtx, store, t.key, t.id)
+		case taskCanonical:
+			return inv.loadCanonicalManifest(wCtx, store, t.key, t.id)
+		default:
+			return inv.loadReference(wCtx, store, t.key, t.id, t.part)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	inv.sortIssues()
 	return partManifests, stagedSet, nil
 }
 
@@ -277,30 +322,37 @@ func parseStagedKey(k, stagedPref string) string {
 	return datasetlayout.LegacyStagedID(k, stagedPref)
 }
 
-func (inv *Inventory) classifyGrammarKey(
-	ctx context.Context,
-	store lode.ObjectStore,
+func (inv *Inventory) indexGrammarKey(
 	k string,
 	partManifests map[lode.SnapshotID][]string,
-) error {
+) (scanTask, bool) {
 	sp, ok := inv.Grammar.Parse(k)
 	if !ok || sp.Dataset != string(inv.DatasetID) {
-		return nil
+		return scanTask{}, false
 	}
 	sid := lode.SnapshotID(sp.Snapshot)
 	switch sp.Kind {
 	case datasetlayout.ManifestLeaf:
 		if sp.Partition == "" {
-			return inv.loadCanonicalManifest(ctx, store, k, sid)
+			return scanTask{kind: taskCanonical, key: k, id: sid}, true
 		}
 		partManifests[sid] = append(partManifests[sid], k)
 		inv.LegacyPartManifest[sid] = append(inv.LegacyPartManifest[sid], k)
 	case datasetlayout.ReferenceLeaf:
-		return inv.loadReference(ctx, store, k, sid, sp.Partition)
+		return scanTask{kind: taskReference, key: k, id: sid, part: sp.Partition}, true
 	case datasetlayout.DataLeaf:
 		inv.DataBySnap[sid] = append(inv.DataBySnap[sid], k)
 	}
-	return nil
+	return scanTask{}, false
+}
+
+func (inv *Inventory) sortIssues() {
+	slices.SortFunc(inv.Issues, func(a, b Issue) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
 }
 
 func (inv *Inventory) loadTombstone(ctx context.Context, store lode.ObjectStore, key string, id lode.SnapshotID) error {
@@ -312,6 +364,8 @@ func (inv *Inventory) loadTombstone(ctx context.Context, store lode.ObjectStore,
 		return err
 	}
 	t, vErr := DecodeTombstone(raw, id)
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
 	if vErr == nil {
 		inv.Tombstones[id] = t
 	} else {
@@ -329,6 +383,8 @@ func (inv *Inventory) loadCanonicalManifest(ctx context.Context, store lode.Obje
 		return err
 	}
 	m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
 	if vErr == nil {
 		inv.Canonical[id] = m
 		inv.Live[id] = m
@@ -346,7 +402,10 @@ func (inv *Inventory) loadReference(ctx context.Context, store lode.ObjectStore,
 	if err != nil {
 		return err
 	}
-	if _, vErr := partref.DecodeReference(raw, string(inv.DatasetID), string(id), part); vErr == nil {
+	_, vErr := partref.DecodeReference(raw, string(inv.DatasetID), string(id), part)
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	if vErr == nil {
 		if inv.RefsBySnap[id] == nil {
 			inv.RefsBySnap[id] = make(map[string]struct{})
 		}
@@ -368,23 +427,35 @@ func (inv *Inventory) loadPreCanonical(ctx context.Context, store lode.ObjectSto
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		paths := partManifests[id]
-		slices.Sort(paths)
-		raw, err := ReadBytes(ctx, store, paths[0])
-		if errors.Is(err, lode.ErrNotFound) {
-			continue
+		slices.Sort(partManifests[id])
+	}
+	err := RunParallel(ctx, inv.concurrency, ids, func(wCtx context.Context, _ int, id lode.SnapshotID) error {
+		src := partManifests[id][0]
+		raw, rErr := ReadBytes(wCtx, store, src)
+		if errors.Is(rErr, lode.ErrNotFound) {
+			return nil
 		}
-		if err != nil {
-			return err
+		if rErr != nil {
+			return rErr
 		}
 		m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+		inv.mu.Lock()
+		defer inv.mu.Unlock()
 		if vErr != nil {
-			inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: paths[0], SnapshotID: id, Detail: vErr.Error()})
-			continue
+			inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: src, SnapshotID: id, Detail: vErr.Error()})
+			return nil
 		}
-		inv.PreCanonical = append(inv.PreCanonical, PreCanonical{ID: id, Source: paths[0], RawBytes: raw, Manifest: m})
+		inv.PreCanonical = append(inv.PreCanonical, PreCanonical{ID: id, Source: src, RawBytes: raw, Manifest: m})
 		inv.Live[id] = m
+		return nil
+	})
+	if err != nil {
+		return err
 	}
+	slices.SortFunc(inv.PreCanonical, func(a, b PreCanonical) int {
+		return strings.Compare(string(a.ID), string(b.ID))
+	})
+	inv.sortIssues()
 	return nil
 }
 
@@ -401,12 +472,43 @@ func (inv *Inventory) checkIndexMarker(ctx context.Context, store lode.ObjectSto
 		return err
 	}
 	inv.IndexMarkerPresent = true
-	if _, vErr := partref.DecodeIndexComplete(raw, string(inv.DatasetID)); vErr == nil {
+	if marker, vErr := partref.DecodeIndexComplete(raw, string(inv.DatasetID)); vErr == nil {
 		inv.IndexMarkerValid = true
+		inv.IndexMarkerThrough = lode.SnapshotID(marker.ThroughSnapshotID)
 	} else {
 		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-index-marker", Path: markerKey, Detail: vErr.Error()})
 	}
 	return nil
+}
+
+func (inv *Inventory) checkProtocolRegression() {
+	if !inv.Partitioned || !inv.IndexMarkerValid || inv.HeadState != HeadCommitted || inv.HeadManifest == nil {
+		return
+	}
+	seen := make(map[lode.SnapshotID]struct{})
+	for cur := inv.HeadID; cur != ""; {
+		if _, dup := seen[cur]; dup {
+			return
+		}
+		seen[cur] = struct{}{}
+		m, ok := inv.Live[cur]
+		if !ok {
+			return
+		}
+		if m.FormatVersion != "1.3.0" || m.PartitionIndex != lode.PartitionIndexComplete {
+			inv.Issues = append(inv.Issues, Issue{
+				Kind:       "protocol-regression",
+				Path:       inv.Grammar.ManifestPath(string(inv.DatasetID), string(cur)),
+				SnapshotID: cur,
+				Detail:     fmt.Sprintf("post-migration snapshot records format %s (partition_index=%q)", m.FormatVersion, m.PartitionIndex),
+			})
+			return
+		}
+		if cur == inv.IndexMarkerThrough {
+			return
+		}
+		cur = m.ParentSnapshotID
+	}
 }
 
 func (inv *Inventory) resolveHead(ctx context.Context, store lode.ObjectStore, hasPointer bool) error {

@@ -335,6 +335,8 @@ func (r *ReadRoot) openView(ctx context.Context, id DatasetID, opts []ViewOption
 			return nil, err
 		}
 		d.anchorLegacyPaths = opened.legacyPaths
+	} else if opened.PartitionIndex == PartitionIndexComplete {
+		d.rememberCompleteHead(opened.ID)
 	}
 	return d, nil
 }

@@ -104,8 +104,8 @@ Opening a handle or view writes nothing to storage.
 
 | Operation | Store Calls (warm) | Store Calls (cold) | Memory |
 |-----------|-------------------|--------------------|--------|
-| `Records.Write` (unpartitioned) | 6–7 fixed (`Put` data + `Put` staged + CAS + `Put` manifest + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
-| `Records.Write` (`P` partitions) | `2P + 5` to `2P + 7` (`P` data `Put` + `P` reference `Put` + `Put` staged + CAS + 1 canonical manifest `Put` + `Get` pointer + `Delete` staged; +1 `index-complete.json` `Put` on initial commit) | scan fallback | O(R + encoded) |
+| `Records.Write` (unpartitioned) | 6–7 fixed (`Put` data + `Put` staged + `Exists` abort fence + CAS + `Put` manifest + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
+| `Records.Write` (`P` partitions) | `2P + 6` to `2P + 8` (`P` data `Put` + `P` reference `Put` + `Put` staged + `Exists` abort fence + CAS + 1 canonical manifest `Put` + `Get` pointer + `Delete` staged; +1 `index-complete.json` `Put` on initial commit) | scan fallback | O(R + encoded) |
 | `Blobs.Write` | 6–7 fixed | scan fallback | O(payload) |
 | `Blobs.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
 | `Records.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
