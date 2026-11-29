@@ -430,7 +430,7 @@ func (r sweepRun) actionFor(ctx context.Context, g snapshotKeys) (objectAction, 
 	if err != nil || live {
 		return objectAction{}, err
 	}
-	if !r.dryRun && history.IsGeneratedID(g.id) {
+	if history.IsGeneratedID(g.id) {
 		keep, fenceErr := r.fenceOrphanCommit(ctx, g.id, derived)
 		if fenceErr != nil || keep {
 			return objectAction{}, fenceErr
@@ -441,55 +441,91 @@ func (r sweepRun) actionFor(ctx context.Context, g snapshotKeys) (objectAction, 
 
 const orphanStagedHold = maxCommitAge + 5*time.Minute
 
+func (r sweepRun) writeAbortFence(ctx context.Context, id SnapshotID, abortPath string) error {
+	if r.dryRun {
+		return nil
+	}
+	data, err := partref.EncodeAbortedCommit(string(r.ds.id), string(id), time.Now())
+	if err != nil { //nolint:errjoin // reason: Put requires encoded abort-fence bytes
+		return err
+	}
+	if putErr := r.ds.store.Put(ctx, abortPath, bytes.NewReader(data)); putErr != nil && !errors.Is(putErr, ErrPathExists) {
+		return fmt.Errorf("failed to write abort fence %s: %w", abortPath, putErr)
+	}
+	return nil
+}
+
 // fenceOrphanCommit writes aborted/<id>.json before deleting any object of an
 // uncommitted snapshot past grace, then checks staged and canonical manifests
 // so Dekker store-buffer ordering guarantees no live writer can advance latest
 // or publish a manifest after its objects are reclaimed, regardless of Grace.
 func (r sweepRun) fenceOrphanCommit(ctx context.Context, id SnapshotID, derived []string) (keep bool, err error) {
-	data, err := partref.EncodeAbortedCommit(string(r.ds.id), string(id), time.Now())
-	if err != nil {
+	abortPath := r.ds.layout.abortedPath(r.ds.id, id)
+	if err := r.writeAbortFence(ctx, id, abortPath); err != nil {
 		return false, err
 	}
-	abortPath := r.ds.layout.abortedPath(r.ds.id, id)
-	if putErr := r.ds.store.Put(ctx, abortPath, bytes.NewReader(data)); putErr != nil && !errors.Is(putErr, ErrPathExists) {
-		return false, fmt.Errorf("failed to write abort fence %s: %w", abortPath, putErr)
-	}
 	staged, sErr := r.ds.history.PeekStaged(ctx, id)
-	if sErr != nil && !errors.Is(sErr, ErrNotFound) {
+	switch {
+	case sErr == nil:
+		return r.reconcileStagedOrphan(ctx, id, abortPath, staged, derived)
+	case !errors.Is(sErr, ErrNotFound):
 		return true, sErr
-	}
-	if sErr == nil {
-		return r.reconcileStagedOrphan(ctx, id, abortPath, staged.Pending)
+	case r.dryRun:
+		return false, nil
 	}
 	live, err := r.ds.anyManifest(ctx, id, derived)
 	if err != nil {
 		return true, err
 	}
 	if live {
-		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
-		return true, nil
+		return r.spareOrphanFence(ctx, abortPath)
 	}
 	return false, nil
 }
 
-func (r sweepRun) reconcileStagedOrphan(ctx context.Context, id SnapshotID, abortPath string, pending bool) (bool, error) {
-	if !pending {
+func (r sweepRun) spareOrphanFence(ctx context.Context, abortPath string) (bool, error) {
+	if !r.dryRun {
 		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
-		return true, nil
+	}
+	return true, nil
+}
+
+func (r sweepRun) reconcileStagedOrphan(
+	ctx context.Context,
+	id SnapshotID,
+	abortPath string,
+	staged *history.Snapshot[SnapshotID, Manifest],
+	derived []string,
+) (bool, error) {
+	if !staged.Pending {
+		return r.spareOrphanFence(ctx, abortPath)
 	}
 	head, pErr := r.ds.history.ReadPointer(ctx)
-	if pErr != nil && !errors.Is(pErr, ErrNotFound) {
+	var currentHead SnapshotID
+	switch {
+	case pErr == nil:
+		currentHead = head
+	case !errors.Is(pErr, ErrNotFound):
 		return true, pErr
 	}
-	if pErr == nil && head == id {
-		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
-		return true, nil
+	if currentHead == id {
+		return r.spareOrphanFence(ctx, abortPath)
 	}
-	if began, ok := history.Instant(id); !ok || time.Since(began) < orphanStagedHold {
-		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
-		return true, nil
+	live, mErr := r.ds.anyManifest(ctx, id, derived)
+	if mErr != nil {
+		return true, mErr
 	}
-	r.ds.deleteOrphanStaged(ctx, id)
+	if live {
+		return r.spareOrphanFence(ctx, abortPath)
+	}
+	if currentHead == staged.Manifest.ParentSnapshotID {
+		if began, ok := history.Instant(id); !ok || time.Since(began) < orphanStagedHold {
+			return r.spareOrphanFence(ctx, abortPath)
+		}
+	}
+	if !r.dryRun {
+		r.ds.deleteOrphanStaged(ctx, id)
+	}
 	return false, nil
 }
 
