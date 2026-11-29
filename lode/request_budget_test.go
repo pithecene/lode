@@ -176,7 +176,7 @@ func TestRequestBudget_GlobalFallbackBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Absent snapshot lookup currently falls back to history.Find (full dataset List).
+	// 1. Absent snapshot lookup checks canonical manifest directly (0 dataset Lists).
 	absentID := lode.SnapshotID("1799000000000000001-0123456789abcdef")
 	missStats := f.meter.Measure(func() {
 		_, err := view.Snapshot(ctx, absentID)
@@ -184,22 +184,22 @@ func TestRequestBudget_GlobalFallbackBaseline(t *testing.T) {
 			t.Fatalf("Snapshot(absent) = %v, want ErrNotFound", err)
 		}
 	})
-	if missStats.Lists != 1 || missStats.ListedKeys <= 350 {
-		t.Errorf("Snapshot(absent) baseline: Lists=%d ListedKeys=%d, want 1 full dataset List", missStats.Lists, missStats.ListedKeys)
+	if missStats.Lists != 0 || missStats.ListedKeys != 0 {
+		t.Errorf("Snapshot(absent): Lists=%d ListedKeys=%d, want 0 Lists", missStats.Lists, missStats.ListedKeys)
 	}
 
-	// 2. Explicit-ID Expire currently lists the entire dataset to discover partition copies.
+	// 2. Explicit-ID Expire derives partition reference paths from manifest Objects (0 dataset Lists).
 	expireStats := f.meter.Measure(func() {
 		rep, err := f.ds.Expire(ctx, lode.ExpireRequest{IDs: f.otherIDs[:2]})
 		if err != nil || len(rep.Expired) != 2 {
 			t.Fatalf("Expire(IDs) = %+v, %v; want 2 expired", rep, err)
 		}
 	})
-	if expireStats.Lists != 1 || expireStats.ListedKeys <= 350 {
-		t.Errorf("Expire(IDs) baseline: Lists=%d ListedKeys=%d, want 1 full dataset List", expireStats.Lists, expireStats.ListedKeys)
+	if expireStats.Lists != 0 || expireStats.ListedKeys != 0 {
+		t.Errorf("Expire(IDs): Lists=%d ListedKeys=%d, want 0 Lists", expireStats.Lists, expireStats.ListedKeys)
 	}
 
-	// 3. Pending non-first head currently triggers full dataset List on OpenView and Open.
+	// 3. Unstaged manual pointer edit falls back to bounded dataset scan.
 	headSnap, err := view.Latest(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -216,8 +216,8 @@ func TestRequestBudget_GlobalFallbackBaseline(t *testing.T) {
 			t.Fatalf("OpenView under pending head: %v", err)
 		}
 	})
-	if pendingViewStats.Lists != 1 || pendingViewStats.ListedKeys <= 350 {
-		t.Errorf("OpenView(pending head) baseline: Lists=%d ListedKeys=%d, want 1 full dataset List",
+	if pendingViewStats.Lists != 1 || pendingViewStats.ListedKeys < 340 {
+		t.Errorf("OpenView(unstaged pointer): Lists=%d ListedKeys=%d, want 1 fallback List",
 			pendingViewStats.Lists, pendingViewStats.ListedKeys)
 	}
 
@@ -228,8 +228,8 @@ func TestRequestBudget_GlobalFallbackBaseline(t *testing.T) {
 			t.Fatalf("Open writer under pending head: %v", err)
 		}
 	})
-	if pendingWriterStats.Lists != 1 || pendingWriterStats.ListedKeys <= 350 {
-		t.Errorf("OpenWriter(pending head) baseline: Lists=%d ListedKeys=%d, want 1 full dataset List",
+	if pendingWriterStats.Lists != 1 || pendingWriterStats.ListedKeys < 340 {
+		t.Errorf("OpenWriter(unstaged pointer): Lists=%d ListedKeys=%d, want 1 fallback List",
 			pendingWriterStats.Lists, pendingWriterStats.ListedKeys)
 	}
 
@@ -244,7 +244,7 @@ func TestRequestBudget_TombstoneInventoryAndConcurrentPrefetch(t *testing.T) {
 	f := newBudgetFixture(t, 80)
 	ctx := t.Context()
 
-	// Seed 25 synthetic tombstones to verify leaf Manifests currently lists expired/.
+	// Seed 25 synthetic tombstones to verify index-first leaf Manifests skips expired/ listing.
 	for i := range 25 {
 		tombKey := fmt.Sprintf("datasets/quarry/expired/1700000000000000%03d-0123456789abcdef", i)
 		if err := f.mem.Put(ctx, tombKey, bytes.NewReader([]byte("{}"))); err != nil {
@@ -269,8 +269,8 @@ func TestRequestBudget_TombstoneInventoryAndConcurrentPrefetch(t *testing.T) {
 			}
 		}
 	})
-	if tombStats.Lists != 2 || tombStats.ListedKeys < 25 {
-		t.Errorf("Manifests with tombstones baseline: Lists=%d ListedKeys=%d, want Lists=2 and >=25 listed keys",
+	if tombStats.Lists != 1 || tombStats.ListedKeys != 6 {
+		t.Errorf("Manifests with tombstones: Lists=%d ListedKeys=%d, want Lists=1 ListedKeys=6 (no expired/ List)",
 			tombStats.Lists, tombStats.ListedKeys)
 	}
 

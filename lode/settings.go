@@ -208,10 +208,15 @@ func (d *writer) checkManifestSettings(ctx context.Context, headID SnapshotID, h
 	if !recorded.legacy {
 		d.verifiedHead = headID
 	}
+	if head.PartitionIndex == PartitionIndexComplete {
+		d.completeHead = head
+	}
 	if fromStaged {
 		d.pendingHead = headID
+		d.pendingManifest = head
 	} else if d.pendingHead == headID {
 		d.pendingHead = ""
+		d.pendingManifest = nil
 	}
 	return nil
 }
@@ -322,21 +327,23 @@ func declaresManifest(head []byte) bool {
 }
 
 func (d *writer) settingsManifest(ctx context.Context, parent SnapshotID) (*Manifest, bool, error) {
-	type settingsCandidate struct {
-		staged bool
-		load   func() (*Snapshot, error)
+	if s, err := fromHistory(d.history.Snapshot(ctx, parent)); err == nil {
+		return s.Manifest, false, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)
 	}
-	canonical := func() (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, parent)) }
-	loaders := []settingsCandidate{
-		{false, canonical},
-		{true, func() (*Snapshot, error) { return fromHistory(d.history.LoadStaged(ctx, parent)) }},
-		{false, canonical},
-		{false, func() (*Snapshot, error) { return fromHistory(d.history.Newest(ctx)) }},
+	if hs, err := d.history.LoadStaged(ctx, parent); err == nil {
+		return hs.Manifest, hs.Pending, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)
 	}
-	for _, c := range loaders {
-		s, err := c.load()
+	for _, load := range []func() (*Snapshot, error){
+		func() (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, parent)) },
+		func() (*Snapshot, error) { return fromHistory(d.history.Newest(ctx)) },
+	} {
+		s, err := load()
 		if err == nil {
-			return s.Manifest, c.staged, nil
+			return s.Manifest, false, nil
 		}
 		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNoSnapshots) {
 			return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)

@@ -230,12 +230,11 @@ func TestIndexFirst_CompletenessAndRequireComplete(t *testing.T) {
 
 func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
 	t.Run("recoverable staged pending head is held by Sweep and completed by next writer", func(t *testing.T) {
 		store := NewMemory()
 		ds := openOn(t, store, jsonl, hive("day"))
-		first, err := ds.Write(ctx, R(D{"day": "d1", "n": 1}), nil)
+		first, err := ds.Write(t.Context(), R(D{"day": "d1", "n": 1}), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +246,7 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 		testutil.AwaitClockPast(t, string(first.ID))
 
 		sweeper := openOn(t, store, jsonl, hive("day"))
-		rep, err := sweeper.Sweep(ctx, SweepRequest{Grace: time.Nanosecond})
+		rep, err := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
 		if err != nil {
 			t.Fatalf("Sweep with staged pending head = %v", err)
 		}
@@ -255,7 +254,7 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 			t.Fatalf("Sweep reclaimed recoverable pending head objects: %+v", rep)
 		}
 
-		next, err := sweeper.Write(ctx, R(D{"day": "d3", "n": 3}), nil)
+		next, err := sweeper.Write(t.Context(), R(D{"day": "d3", "n": 3}), nil)
 		if err != nil {
 			t.Fatalf("next Write completing pending head = %v", err)
 		}
@@ -263,7 +262,7 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 		if len(d2) != 1 || d2[0].Ref.ID != next.ParentSnapshotID {
 			t.Fatalf("Manifests(day=d2) = %v, want completed parent %s", refsOf(d2), next.ParentSnapshotID)
 		}
-		rows, err := sweeper.Read(ctx, next.ParentSnapshotID)
+		rows, err := sweeper.Read(t.Context(), next.ParentSnapshotID)
 		if err != nil || len(rows) != 1 || rows[0]["day"] != "d2" {
 			t.Fatalf("Read(completed pending parent) = %v, %v", rows, err)
 		}
@@ -272,7 +271,7 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 	t.Run("unrecoverable orphan data and reference are fenced with aborted marker and reclaimed", func(t *testing.T) {
 		store := NewMemory()
 		ds := openOn(t, store, jsonl, hive("day"))
-		if _, err := ds.Write(ctx, R(D{"day": "d1"}), nil); err != nil {
+		if _, err := ds.Write(t.Context(), R(D{"day": "d1"}), nil); err != nil {
 			t.Fatal(err)
 		}
 		orphanID := idAt(time.Now().Add(-time.Hour))
@@ -282,14 +281,14 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Put(ctx, orphanData, strings.NewReader(`{"day":"d9"}`+"\n")); err != nil {
+		if err := store.Put(t.Context(), orphanData, strings.NewReader(`{"day":"d9"}`+"\n")); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Put(ctx, orphanRef, bytes.NewReader(refBytes)); err != nil {
+		if err := store.Put(t.Context(), orphanRef, bytes.NewReader(refBytes)); err != nil {
 			t.Fatal(err)
 		}
 
-		rep, err := ds.Sweep(ctx, SweepRequest{Grace: time.Minute})
+		rep, err := ds.Sweep(t.Context(), SweepRequest{Grace: time.Minute})
 		if err != nil {
 			t.Fatalf("Sweep = %v", err)
 		}
@@ -302,19 +301,97 @@ func TestIndexFirst_SweepHoldsRecoverablePendingAndFencesOrphans(t *testing.T) {
 	})
 }
 
-func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
+func TestIndexFirst_InitialMarkerRecoveryAndMissingDataset(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
-	mem := NewMemory()
-	meter := &callBudgetStore{Store: mem}
-	layout := Hive("source", "category", "day", "run_id")
+	t.Run("RequireComplete on nonexistent or uncommitted-first dataset returns ErrNotFound", func(t *testing.T) {
+		store := NewMemory()
+		ds := openOn(t, store, jsonl, hive("day"))
+		var missingErr error
+		for _, mErr := range ds.Manifests(t.Context(), partitionPath(t, "day=d1"), ManifestListOptions{RequireComplete: true}) {
+			if mErr != nil {
+				missingErr = mErr
+				break
+			}
+		}
+		if !errors.Is(missingErr, ErrNotFound) {
+			t.Fatalf("nonexistent dataset Manifests(RequireComplete) = %v, want ErrNotFound", missingErr)
+		}
+
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetPutError(errors.New("injected: first manifest lost"), "/manifest.json")
+		if _, err := tryWrite(t, faulty, jsonl, R(D{"day": "d1"}), hive("day")); err == nil {
+			t.Fatal("expected pending first commit error")
+		}
+		var pendingErr error
+		for _, mErr := range ds.Manifests(t.Context(), partitionPath(t, "day=d1"), ManifestListOptions{RequireComplete: true}) {
+			if mErr != nil {
+				pendingErr = mErr
+				break
+			}
+		}
+		if !errors.Is(pendingErr, ErrNotFound) {
+			t.Fatalf("pending-first dataset Manifests(RequireComplete) = %v, want ErrNotFound", pendingErr)
+		}
+	})
+
+	t.Run("interrupted initial canonical publication recovers index-complete marker on next write", func(t *testing.T) {
+		store := NewMemory()
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetPutError(errors.New("injected: initial manifest lost"), "/manifest.json")
+		if _, err := tryWrite(t, faulty, jsonl, R(D{"day": "d1", "n": 1}), hive("day")); err == nil {
+			t.Fatal("expected initial canonical manifest failure")
+		}
+
+		second, err := tryWrite(t, store, jsonl, R(D{"day": "d2", "n": 2}), hive("day"))
+		if err != nil {
+			t.Fatalf("second Write = %v", err)
+		}
+		view, err := OpenReadOnly(Use(store)).Records(t.Context(), "events", jsonl, WithLayout(Hive("day")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := view.IndexComplete(t.Context()); err != nil || !ok {
+			t.Fatalf("IndexComplete after initial recovery = %t, %v; want true, nil", ok, err)
+		}
+		d1 := collect(t, view, partitionPath(t, "day=d1"), ManifestListOptions{RequireComplete: true})
+		d2 := collect(t, view, partitionPath(t, "day=d2"), ManifestListOptions{RequireComplete: true})
+		if len(d1) != 1 || d1[0].Ref.ID != second.ParentSnapshotID || len(d2) != 1 || d2[0].Ref.ID != second.ID {
+			t.Fatalf("recovered partitions d1=%v d2=%v", refsOf(d1), refsOf(d2))
+		}
+	})
+
+	t.Run("interrupted initial index-complete marker Put is restored on next write", func(t *testing.T) {
+		store := NewMemory()
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetPutError(errors.New("injected: marker Put lost"), "index-complete.json")
+		if _, err := tryWrite(t, faulty, jsonl, R(D{"day": "d1", "n": 1}), hive("day")); err == nil {
+			t.Fatal("expected initial marker Put failure")
+		}
+		if exists(t, store, "datasets/events/index-complete.json") {
+			t.Fatal("marker should be absent before recovery")
+		}
+
+		if _, err := tryWrite(t, store, jsonl, R(D{"day": "d2", "n": 2}), hive("day")); err != nil {
+			t.Fatalf("second Write restoring marker = %v", err)
+		}
+		view, err := OpenReadOnly(Use(store)).Records(t.Context(), "events", jsonl, WithLayout(Hive("day")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := view.IndexComplete(t.Context()); err != nil || !ok {
+			t.Fatalf("IndexComplete after marker restoration = %t, %v; want true, nil", ok, err)
+		}
+	})
+}
+
+func seedSelectiveBudgetFixture(t *testing.T, meter *callBudgetStore, layout Layout) (*Records[D], []SnapshotID) {
+	t.Helper()
+	ctx := t.Context()
 	ds, err := Open(Use(meter)).Records(ctx, "quarry", jsonl, WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Populate 200 background runs across days + 50 expired runs (tombstones).
 	var toExpire []SnapshotID
 	for i := range 200 {
 		day := fmt.Sprintf("2026-10-%02d", (i%28)+1)
@@ -334,7 +411,6 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write 5 committed snapshots for one target run.
 	var targetIDs []SnapshotID
 	for seq := range 5 {
 		snap, wErr := ds.Write(ctx, R(
@@ -345,28 +421,25 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 		}
 		targetIDs = append(targetIDs, snap.ID)
 	}
-	// Keep head ahead of targetIDs so targetIDs can also be expired later.
 	if _, err := ds.Write(ctx, R(
 		D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-tail", "seq": 99},
 	), nil); err != nil {
 		t.Fatal(err)
 	}
+	return ds, targetIDs
+}
 
-	view, err := OpenReadOnly(Use(meter)).Records(ctx, "quarry", jsonl, WithLayout(layout))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Selective retrieval of the 5-event run: O(k) calls, 0 expired/ List!
+func assertSelectiveTargetRead(t *testing.T, view *RecordView[D], meter *callBudgetStore) {
+	t.Helper()
 	meter.reset()
 	targetPart := partitionPath(t, "source=web/category=events/day=2026-11-28/run_id=r-target")
 	readCount := 0
-	for loaded, mErr := range view.Manifests(ctx, targetPart, ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
+	for loaded, mErr := range view.Manifests(t.Context(), targetPart, ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
 		if mErr != nil {
 			t.Fatal(mErr)
 		}
 		for _, obj := range loaded.Manifest.Objects {
-			rc, oErr := view.OpenDecompressed(ctx, loaded.Manifest, obj)
+			rc, oErr := view.OpenDecompressed(t.Context(), loaded.Manifest, obj)
 			if oErr != nil {
 				t.Fatal(oErr)
 			}
@@ -388,8 +461,22 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 	if meter.gets.Load() != 11 {
 		t.Fatalf("selective Gets=%d, want 11 (1 latest + 5 manifests + 5 data objects)", meter.gets.Load())
 	}
+}
 
-	// 2. Empty partition on existing dataset: 1 List (0 keys), 0 manifest Gets, 0 items, nil error.
+func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
+	t.Parallel()
+
+	meter := &callBudgetStore{Store: NewMemory()}
+	layout := Hive("source", "category", "day", "run_id")
+	ds, targetIDs := seedSelectiveBudgetFixture(t, meter, layout)
+
+	view, err := OpenReadOnly(Use(meter)).Records(t.Context(), "quarry", jsonl, WithLayout(layout))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertSelectiveTargetRead(t, view, meter)
+
 	meter.reset()
 	emptyPart := partitionPath(t, "source=web/category=events/day=2026-11-28/run_id=r-nonexistent")
 	emptyItems := collect(t, view, emptyPart, ManifestListOptions{RequireComplete: true})
@@ -398,22 +485,20 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 			len(emptyItems), meter.lists.Load(), meter.listKeys.Load(), meter.gets.Load())
 	}
 
-	// 3. Snapshot(absentID) and WithAnchor(absentID): 0 List calls!
 	meter.reset()
 	absent := idAt(time.Now().Add(-24 * time.Hour))
-	if _, sErr := view.Snapshot(ctx, absent); !errors.Is(sErr, ErrNotFound) {
+	if _, sErr := view.Snapshot(t.Context(), absent); !errors.Is(sErr, ErrNotFound) {
 		t.Fatalf("Snapshot(absent) = %v, want ErrNotFound", sErr)
 	}
-	if _, aErr := OpenReadOnly(Use(meter)).Records(ctx, "quarry", jsonl, WithLayout(layout), WithAnchor(absent)); !errors.Is(aErr, ErrNotFound) {
+	if _, aErr := OpenReadOnly(Use(meter)).Records(t.Context(), "quarry", jsonl, WithLayout(layout), WithAnchor(absent)); !errors.Is(aErr, ErrNotFound) {
 		t.Fatalf("WithAnchor(absent) = %v, want ErrNotFound", aErr)
 	}
 	if meter.lists.Load() != 0 {
 		t.Fatalf("Snapshot/WithAnchor miss Lists = %d, want 0", meter.lists.Load())
 	}
 
-	// 4. Explicit-ID Expire: 0 List calls!
 	meter.reset()
-	expRep, err := ds.Expire(ctx, ExpireRequest{IDs: targetIDs})
+	expRep, err := ds.Expire(t.Context(), ExpireRequest{IDs: targetIDs})
 	if err != nil || len(expRep.Expired) != 5 {
 		t.Fatalf("Expire(IDs) = %+v, %v", expRep, err)
 	}
@@ -421,9 +506,8 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 		t.Fatalf("Expire(IDs) Lists = %d, want 0", meter.lists.Load())
 	}
 
-	// 5. Snapshots() lists canonical segments/ only (1 List, 151 live keys, 0 expired/ List).
 	meter.reset()
-	snaps, err := view.Snapshots(ctx)
+	snaps, err := view.Snapshots(t.Context())
 	if err != nil || len(snaps) != 151 {
 		t.Fatalf("Snapshots() len=%d err=%v, want 151, nil", len(snaps), err)
 	}

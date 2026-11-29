@@ -164,30 +164,10 @@ func (g pathGrammar) parse(p string) (sp snapshotPath, ok bool) {
 	sp.dataset = DatasetID(ds)
 
 	if g.partitioned && hasMore {
-		if first, tail, found := strings.Cut(rem, "/"); first == partitionsDir {
-			if !found {
-				return sp, false
-			}
-			partRem, partMore := tail, true
-			partLen := 0
-			matchedSnapshotDir := false
-			for partMore {
-				seg, nextTail, nextFound := strings.Cut(partRem, "/")
-				if seg == g.snapshotDir {
-					if partLen == 0 {
-						return sp, false
-					}
-					sp.partition = tail[:partLen-1]
-					rem, hasMore = partRem, true
-					matchedSnapshotDir = true
-					break
-				}
-				partLen += len(seg) + 1
-				partRem, partMore = nextTail, nextFound
-			}
-			if !matchedSnapshotDir {
-				return sp, false
-			}
+		var valid bool
+		sp.partition, rem, valid = g.parsePartitionSegment(rem)
+		if !valid {
+			return sp, false
 		}
 	}
 	if g.snapshotDir != "" && !expect(g.snapshotDir) {
@@ -219,6 +199,30 @@ func (g pathGrammar) parse(p string) (sp snapshotPath, ok bool) {
 		}
 	}
 	return sp, false
+}
+
+func (g pathGrammar) parsePartitionSegment(rem string) (partition, rest string, ok bool) {
+	first, tail, found := strings.Cut(rem, "/")
+	if first != partitionsDir {
+		return "", rem, true
+	}
+	if !found {
+		return "", "", false
+	}
+	partRem, partMore := tail, true
+	partLen := 0
+	for partMore {
+		seg, nextTail, nextFound := strings.Cut(partRem, "/")
+		if seg == g.snapshotDir {
+			if partLen == 0 {
+				return "", "", false
+			}
+			return tail[:partLen-1], partRem, true
+		}
+		partLen += len(seg) + 1
+		partRem, partMore = nextTail, nextFound
+	}
+	return "", "", false
 }
 
 // -----------------------------------------------------------------------------

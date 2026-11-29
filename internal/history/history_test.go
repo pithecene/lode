@@ -2045,3 +2045,106 @@ func assertRemovedPending(t *testing.T, h *History[id, manifest], s *memStore, c
 		t.Fatal("completion left a manifest in a removed history")
 	}
 }
+
+type attemptStagingKind struct{ stagingKind }
+
+func (attemptStagingKind) StagedAttemptPath(i id, attempt int) string {
+	return fmt.Sprintf("c/staged/%s/%06d.json", i, attempt)
+}
+
+func TestAttemptStaged_ConcurrentCleanupAndOverflow(t *testing.T) {
+	t.Parallel()
+	snapID := id(NewID())
+	parentA := id(NewID())
+	parentB := id(NewID())
+
+	t.Run("descending cleanup race during ascending probe resolves canonical commit", func(t *testing.T) {
+		s := newMemStore()
+		put(t, s, parentA, "parent-a")
+		put(t, s, parentB, "parent-b")
+		s.objects[pointer] = []byte(snapID)
+
+		attempt0 := attemptStagingKind{}.StagedAttemptPath(snapID, 0)
+		attempt1 := attemptStagingKind{}.StagedAttemptPath(snapID, 1)
+		canonical := testKind{}.ManifestPath(snapID)
+
+		s.objects[attempt0] = []byte(fmt.Sprintf(`{"tag":"attempt0","parent":%q}`, parentA))
+		s.objects[attempt1] = []byte(fmt.Sprintf(`{"tag":"attempt1","parent":%q}`, parentB))
+
+		// Simulate concurrent publisher finishing canonical manifest and deleting
+		// attempt 1 and attempt 0 right after the reader reads attempt 0.
+		s.fail = func(op, p string) error {
+			if op == "get" && p == attempt1 {
+				s.objects[canonical] = []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
+				delete(s.objects, attempt1)
+				delete(s.objects, attempt0)
+			}
+			return nil
+		}
+
+		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		got, err := h.Latest(t.Context())
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.ID != snapID || got.Manifest.Tag != "winner" {
+			t.Fatalf("Latest = %+v (%+v), want canonical winner %s", got, got.Manifest, snapID)
+		}
+	})
+
+	t.Run("complete pending rechecks canonical state when cleanup races", func(t *testing.T) {
+		s := newMemStore()
+		s.objects[pointer] = []byte(snapID)
+
+		attempt0 := attemptStagingKind{}.StagedAttemptPath(snapID, 0)
+		attempt1 := attemptStagingKind{}.StagedAttemptPath(snapID, 1)
+		canonical := testKind{}.ManifestPath(snapID)
+
+		s.objects[attempt0] = []byte(fmt.Sprintf(`{"tag":"stale","parent":%q}`, parentA))
+		s.objects[attempt1] = []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
+		winnerBytes := []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
+
+		s.fail = func(op, p string) error {
+			if op == "get" && p == attempt1 {
+				s.objects[canonical] = bytes.Clone(winnerBytes)
+				delete(s.objects, attempt1)
+			}
+			return nil
+		}
+
+		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		if err := h.CompletePending(t.Context(), snapID); err != nil {
+			t.Fatalf("CompletePending: %v", err)
+		}
+		if !bytes.Equal(s.objects[canonical], winnerBytes) {
+			t.Fatalf("canonical = %s, want winner %s", s.objects[canonical], winnerBytes)
+		}
+		if _, exists := s.objects[attempt0]; exists {
+			t.Fatal("leftover attempt 0 was not cleaned up")
+		}
+	})
+
+	t.Run("attempt overflow is rejected explicitly in Advance and probing", func(t *testing.T) {
+		s := newMemStore()
+		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		h.inLoop = true
+		h.attempt = maxStagedAttempts
+		err := h.Advance(t.Context(), "", snapID, &manifest{Tag: "overflow"}, []string{testKind{}.ManifestPath(snapID)})
+		if err == nil || !strings.Contains(err.Error(), "exceeded maximum staged attempts") {
+			t.Fatalf("Advance at maxStagedAttempts = %v, want explicit overflow error", err)
+		}
+
+		// Also verify probing rejects a store holding maxStagedAttempts+1 attempt slots.
+		for i := range maxStagedAttempts + 1 {
+			p := attemptStagingKind{}.StagedAttemptPath(snapID, i)
+			s.objects[p] = []byte(fmt.Sprintf(`{"tag":"a-%d"}`, i))
+		}
+		s.objects[pointer] = []byte(snapID)
+		if _, err := h.PeekStaged(t.Context(), snapID); err == nil || !strings.Contains(err.Error(), "exceeds maximum attempt limit") {
+			t.Fatalf("PeekStaged overflow = %v, want explicit overflow error", err)
+		}
+		if err := h.CompletePending(t.Context(), snapID); err == nil || !strings.Contains(err.Error(), "exceeds maximum attempt limit") {
+			t.Fatalf("CompletePending overflow = %v, want explicit overflow error", err)
+		}
+	})
+}
