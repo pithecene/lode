@@ -426,7 +426,7 @@ func TestMaintain_BlobCodecTombstoneAndAmbiguousCAS(t *testing.T) {
 
 	t.Run("migrating legacy blob dataset preserves readable single-object head", func(t *testing.T) {
 		store := lode.NewMemory()
-		blobs, err := lode.Open(lode.Use(store), lode.WithChecksum(lode.SHA256())).Blobs(t.Context(), "raw")
+		blobs, err := lode.Open(lode.Use(store)).Blobs(t.Context(), "raw", lode.WithChecksum(lode.SHA256()))
 		if err != nil {
 			t.Fatal(err)
 		}

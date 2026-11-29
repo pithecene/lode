@@ -536,14 +536,15 @@ func (inv *Inventory) checkLegacyTombstoneCopies(
 			return false, err
 		}
 		m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+		if vErr == nil && TombstoneDescribes(t, m) {
+			continue
+		}
+		detail := "tombstone does not match partition manifest"
 		if vErr != nil {
-			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: vErr.Error()})
-			return true, nil
+			detail = vErr.Error()
 		}
-		if !TombstoneDescribes(t, m) {
-			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: "tombstone does not match partition manifest"})
-			return true, nil
-		}
+		inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: detail})
+		return true, nil
 	}
 	return false, nil
 }
