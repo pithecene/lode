@@ -75,15 +75,15 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 }
 
 func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) error {
-	if err := d.verifyPendingObjects(ctx, parent, d.pendingManifest); err != nil {
+	if err := d.verifyPendingObjects(ctx, parent, d.pendingManifest); err != nil { //nolint:errjoin // reason: CompletePending must not publish a manifest whose data objects are missing
 		return err
 	}
-	if err := d.history.CompletePending(ctx, parent); err != nil {
-		return err
+	err := d.history.CompletePending(ctx, parent)
+	if err == nil {
+		d.pendingHead = ""
+		d.pendingManifest = nil
 	}
-	d.pendingHead = ""
-	d.pendingManifest = nil
-	return nil
+	return err
 }
 
 func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m *Manifest) error {
