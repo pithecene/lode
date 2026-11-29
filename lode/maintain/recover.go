@@ -182,7 +182,7 @@ func putAbortFence(ctx context.Context, store lode.Store, abortKey string, ds lo
 		return rErr
 	}
 	if _, vErr := partref.DecodeAbortedCommit(existing, string(ds), string(id)); vErr != nil {
-		return fmt.Errorf("lode: abort fence %s already exists with invalid content: %w", abortKey, errors.Join(vErr, lode.ErrPathExists))
+		return fmt.Errorf("abort fence %s already exists with invalid content: %w", abortKey, errors.Join(vErr, lode.ErrPathExists))
 	}
 	return nil
 }

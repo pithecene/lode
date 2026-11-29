@@ -286,8 +286,9 @@ The package `volume` defines its own `volume.Option` interface:
 
 `inspect.VerifyDataset(ctx, factory, id, opts...)` performs a read-only
 structural audit over any `lode.Factory[lode.ObjectStore]` (configured with
-`inspect.Option` such as `inspect.WithFlatPaths()`) and returns an
-`*inspect.DatasetReport` (`DatasetReport.Healthy() bool`):
+`inspect.Option` such as `inspect.WithFlatPaths()` and
+`inspect.WithMaxConcurrency(n)`) and returns an `*inspect.DatasetReport`
+(`DatasetReport.Healthy() bool`):
 - `inspect.HeadState`: `inspect.HeadCommitted`, `inspect.HeadPendingRecoverable`,
   `inspect.HeadPendingUnrecoverable`, and `inspect.HeadPointerless`.
 - Index and integrity details: `IndexComplete`, `IndexMarkerPresent`,
@@ -313,9 +314,10 @@ missing dataset head pointer and returns a `*maintain.RecoveryReport` whose
 `maintain.RecoveryRewoundAbandoned`.
 
 `maintain.Option` constructors: `maintain.WithFlatPaths()`,
-`maintain.WithDryRun()`, `maintain.WithRetry(n)`,
-`maintain.WithRetryBaseDelay(d)`, `maintain.WithRetryMaxDelay(d)`, and
-`maintain.WithRetryJitter(j)`.
+`maintain.WithDryRun()`, `maintain.WithMaxConcurrency(n)`,
+`maintain.WithCodecDescription(desc)`, `maintain.WithTargetHead(id)`,
+`maintain.WithRetry(n)`, `maintain.WithRetryBaseDelay(d)`,
+`maintain.WithRetryMaxDelay(d)`, and `maintain.WithRetryJitter(j)`.
 
 ---
 
