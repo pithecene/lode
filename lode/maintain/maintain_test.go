@@ -28,7 +28,7 @@ func mustWriteD(t *testing.T, ds *lode.Records[lode.D], rows ...lode.D) *lode.Sn
 	return snap
 }
 
-func openHiveDayRunEvents(t *testing.T) (lode.Store, *lode.Records[lode.D], lode.Layout) {
+func openHiveDayRunEvents(t *testing.T) (lode.RangeStore, *lode.Records[lode.D], lode.Layout) {
 	t.Helper()
 	store := lode.NewMemory()
 	layout := lode.Hive("day", "run_id")
@@ -664,7 +664,7 @@ func TestRecoverHead_FollowsParentLineageAndFailsClosedOnAmbiguity(t *testing.T)
 	})
 }
 
-func seedRestartableLegacyHive(t *testing.T) (lode.Store, lode.Layout) {
+func seedRestartableLegacyHive(t *testing.T) (lode.RangeStore, lode.Layout) {
 	t.Helper()
 	store, ds, layout := openHiveDayRunEvents(t)
 	s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "n": 1})
