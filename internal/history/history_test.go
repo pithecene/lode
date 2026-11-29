@@ -2052,6 +2052,33 @@ func (attemptStagingKind) StagedAttemptPath(i id, attempt int) string {
 	return fmt.Sprintf("c/staged/%s/%06d.json", i, attempt)
 }
 
+type attemptRaceFixture struct {
+	store     *memStore
+	attempt0  string
+	attempt1  string
+	canonical string
+	winner    []byte
+}
+
+func newAttemptRaceFixture(t *testing.T, snapID, parentA, parentB id) attemptRaceFixture {
+	t.Helper()
+	s := newMemStore()
+	put(t, s, parentA, "parent-a")
+	put(t, s, parentB, "parent-b")
+	s.objects[pointer] = []byte(snapID)
+
+	f := attemptRaceFixture{
+		store:     s,
+		attempt0:  attemptStagingKind{}.StagedAttemptPath(snapID, 0),
+		attempt1:  attemptStagingKind{}.StagedAttemptPath(snapID, 1),
+		canonical: testKind{}.ManifestPath(snapID),
+		winner:    []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB)),
+	}
+	s.objects[f.attempt0] = []byte(fmt.Sprintf(`{"tag":"stale","parent":%q}`, parentA))
+	s.objects[f.attempt1] = bytes.Clone(f.winner)
+	return f
+}
+
 func TestAttemptStaged_ConcurrentCleanupAndOverflow(t *testing.T) {
 	t.Parallel()
 	snapID := id(NewID())
@@ -2059,30 +2086,17 @@ func TestAttemptStaged_ConcurrentCleanupAndOverflow(t *testing.T) {
 	parentB := id(NewID())
 
 	t.Run("descending cleanup race during ascending probe resolves canonical commit", func(t *testing.T) {
-		s := newMemStore()
-		put(t, s, parentA, "parent-a")
-		put(t, s, parentB, "parent-b")
-		s.objects[pointer] = []byte(snapID)
-
-		attempt0 := attemptStagingKind{}.StagedAttemptPath(snapID, 0)
-		attempt1 := attemptStagingKind{}.StagedAttemptPath(snapID, 1)
-		canonical := testKind{}.ManifestPath(snapID)
-
-		s.objects[attempt0] = []byte(fmt.Sprintf(`{"tag":"attempt0","parent":%q}`, parentA))
-		s.objects[attempt1] = []byte(fmt.Sprintf(`{"tag":"attempt1","parent":%q}`, parentB))
-
-		// Simulate concurrent publisher finishing canonical manifest and deleting
-		// attempt 1 and attempt 0 right after the reader reads attempt 0.
-		s.fail = func(op, p string) error {
-			if op == "get" && p == attempt1 {
-				s.objects[canonical] = []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
-				delete(s.objects, attempt1)
-				delete(s.objects, attempt0)
+		f := newAttemptRaceFixture(t, snapID, parentA, parentB)
+		f.store.fail = func(op, p string) error {
+			if op == "get" && p == f.attempt1 {
+				f.store.objects[f.canonical] = bytes.Clone(f.winner)
+				delete(f.store.objects, f.attempt1)
+				delete(f.store.objects, f.attempt0)
 			}
 			return nil
 		}
 
-		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		h := New(f.store, attemptStagingKind{}, pointer, "test manifest", testErrors)
 		got, err := h.Latest(t.Context())
 		if err != nil {
 			t.Fatalf("Latest: %v", err)
@@ -2093,33 +2107,23 @@ func TestAttemptStaged_ConcurrentCleanupAndOverflow(t *testing.T) {
 	})
 
 	t.Run("complete pending rechecks canonical state when cleanup races", func(t *testing.T) {
-		s := newMemStore()
-		s.objects[pointer] = []byte(snapID)
-
-		attempt0 := attemptStagingKind{}.StagedAttemptPath(snapID, 0)
-		attempt1 := attemptStagingKind{}.StagedAttemptPath(snapID, 1)
-		canonical := testKind{}.ManifestPath(snapID)
-
-		s.objects[attempt0] = []byte(fmt.Sprintf(`{"tag":"stale","parent":%q}`, parentA))
-		s.objects[attempt1] = []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
-		winnerBytes := []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB))
-
-		s.fail = func(op, p string) error {
-			if op == "get" && p == attempt1 {
-				s.objects[canonical] = bytes.Clone(winnerBytes)
-				delete(s.objects, attempt1)
+		f := newAttemptRaceFixture(t, snapID, parentA, parentB)
+		f.store.fail = func(op, p string) error {
+			if op == "get" && p == f.attempt1 {
+				f.store.objects[f.canonical] = bytes.Clone(f.winner)
+				delete(f.store.objects, f.attempt1)
 			}
 			return nil
 		}
 
-		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		h := New(f.store, attemptStagingKind{}, pointer, "test manifest", testErrors)
 		if err := h.CompletePending(t.Context(), snapID); err != nil {
 			t.Fatalf("CompletePending: %v", err)
 		}
-		if !bytes.Equal(s.objects[canonical], winnerBytes) {
-			t.Fatalf("canonical = %s, want winner %s", s.objects[canonical], winnerBytes)
+		if !bytes.Equal(f.store.objects[f.canonical], f.winner) {
+			t.Fatalf("canonical = %s, want winner %s", f.store.objects[f.canonical], f.winner)
 		}
-		if _, exists := s.objects[attempt0]; exists {
+		if _, exists := f.store.objects[f.attempt0]; exists {
 			t.Fatal("leftover attempt 0 was not cleaned up")
 		}
 	})

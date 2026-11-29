@@ -631,6 +631,24 @@ func (p *prefetch) acquireSlot() (func(), bool) {
 	}
 }
 
+func (p *prefetch) acquireSlot() (func(), bool) {
+	if p.d.sem == nil {
+		return func() {}, true
+	}
+	release := func() { <-p.d.sem }
+	select {
+	case p.d.sem <- struct{}{}:
+		return release, true
+	default:
+	}
+	select {
+	case p.d.sem <- struct{}{}:
+		return release, true
+	case <-p.ctx.Done():
+		return nil, false
+	}
+}
+
 // startLoad starts loading m. The outcome channel holds one value, so the
 // load can send its outcome after the listing stops receiving, and the
 // listing's wait for its loads never blocks on an unread send.
