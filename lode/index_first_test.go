@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,7 +109,8 @@ func TestIndexFirst_ReferenceRetryAndIdempotency(t *testing.T) {
 
 	t.Run("CAS conflict retry reuses pre-staged reference without rewriting", func(t *testing.T) {
 		base := NewMemory()
-		if _, err := tryWrite(t, base, jsonl, R(D{"day": "d1"}), hive("day")); err != nil {
+		seed, err := tryWrite(t, base, jsonl, R(D{"day": "d1"}), hive("day"))
+		if err != nil {
 			t.Fatal(err)
 		}
 		rs := &refReplayStore{Store: base}
@@ -126,9 +128,11 @@ func TestIndexFirst_ReferenceRetryAndIdempotency(t *testing.T) {
 		if rs.refPuts != 1 {
 			t.Fatalf("refPuts = %d, want 1 pre-CAS reference write across CAS retry", rs.refPuts)
 		}
-		got := collect(t, loser, partitionPath(t, "day=d1"), ManifestListOptions{RequireComplete: true})
-		if len(got) != 2 || got[1].Ref.ID != snap.ID {
-			t.Fatalf("Manifests(day=d1) = %v, want 2 snapshots ending in %s", refsOf(got), snap.ID)
+		got := refsOf(collect(t, loser, partitionPath(t, "day=d1"), ManifestListOptions{RequireComplete: true}))
+		hasSeed := slices.ContainsFunc(got, func(r ManifestRef) bool { return r.ID == seed.ID })
+		hasSnap := slices.ContainsFunc(got, func(r ManifestRef) bool { return r.ID == snap.ID })
+		if len(got) != 2 || !hasSeed || !hasSnap {
+			t.Fatalf("Manifests(day=d1) = %v, want {%s, %s}", got, seed.ID, snap.ID)
 		}
 	})
 }
@@ -523,6 +527,16 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 	}
 }
 
+func awaitStagedIDPastClock(t *testing.T, stagedKey string) {
+	t.Helper()
+	const marker = "/staged/"
+	if _, after, ok := strings.Cut(stagedKey, marker); ok {
+		if id, _, hasSlash := strings.Cut(after, "/"); hasSlash {
+			testutil.AwaitClockPast(t, id)
+		}
+	}
+}
+
 func TestIndexFirst_DekkerOrphanSweepAndSubMinuteWriterRace(t *testing.T) {
 	t.Parallel()
 
@@ -540,7 +554,7 @@ func TestIndexFirst_DekkerOrphanSweepAndSubMinuteWriterRace(t *testing.T) {
 		faulty.SetBeforePut(func(p string) {
 			if !paused && strings.Contains(p, "/staged/") {
 				paused = true
-				time.Sleep(2 * time.Millisecond)
+				awaitStagedIDPastClock(t, p)
 				rep, sErr := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
 				if sErr != nil || rep.Orphans != 1 {
 					t.Errorf("Sweep(Grace=1ns) = %+v, %v; want 1 orphan reclaimed", rep, sErr)
@@ -575,7 +589,7 @@ func TestIndexFirst_DekkerOrphanSweepAndSubMinuteWriterRace(t *testing.T) {
 		faulty.SetAfterPut(func(p string, err error) {
 			if err == nil && !swept && strings.Contains(p, "/staged/") {
 				swept = true
-				time.Sleep(2 * time.Millisecond)
+				awaitStagedIDPastClock(t, p)
 				rep, sErr := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
 				if sErr != nil || rep.Orphans != 0 {
 					t.Errorf("Sweep(Grace=1ns) after stage = %+v, %v; want 0 orphans deleted", rep, sErr)

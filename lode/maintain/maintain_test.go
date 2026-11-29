@@ -567,7 +567,7 @@ func TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS(t *testing.T) {
 		if _, err := maintain.RecoverHead(t.Context(), lode.Use[lode.Store](faulty), "events"); err == nil {
 			t.Fatal("expected first RecoverHead failure on CAS")
 		}
-		time.Sleep(2 * time.Millisecond)
+		testutil.AwaitClockPast(t, string(abandoned))
 		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events")
 		if err != nil || rep.Action != maintain.RecoveryRewoundAbandoned || rep.HeadID != good.ID {
 			t.Fatalf("retried RecoverHead = %+v, %v", rep, err)
