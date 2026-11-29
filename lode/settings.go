@@ -210,6 +210,13 @@ func (d *writer) checkManifestSettings(ctx context.Context, headID SnapshotID, h
 	}
 	if head.PartitionIndex == PartitionIndexComplete {
 		d.completeHead = head
+		if !fromStaged {
+			d.rememberCompleteHead(headID)
+		}
+	} else if d.layout.supportsPartitions() {
+		if err := d.rejectRegressedIndexHead(ctx, headID, head); err != nil {
+			return err
+		}
 	}
 	if fromStaged {
 		d.pendingHead = headID
@@ -217,6 +224,16 @@ func (d *writer) checkManifestSettings(ctx context.Context, headID SnapshotID, h
 	} else if d.pendingHead == headID {
 		d.pendingHead = ""
 		d.pendingManifest = nil
+	}
+	return nil
+}
+
+func (d *writer) rejectRegressedIndexHead(ctx context.Context, headID SnapshotID, head *Manifest) error {
+	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check gates protocol regression detection
+		return err
+	}
+	if d.indexComplete.Load() {
+		return fmt.Errorf("lode: publication protocol regression: dataset %s has index-complete.json but head %s records format %s (partition_index=%q): %w", d.id, headID, head.FormatVersion, head.PartitionIndex, ErrSettingsMismatch)
 	}
 	return nil
 }

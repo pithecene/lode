@@ -415,6 +415,12 @@ func TestWrite_SettingsCheckRacingAFirstCommit(t *testing.T) {
 func legacyHive(t *testing.T, store Store, snap *Snapshot) {
 	t.Helper()
 	for _, k := range storeKeys(t, store) {
+		if strings.HasSuffix(k, "/index-complete.json") {
+			if err := store.Delete(t.Context(), k); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if !strings.HasSuffix(k, string(snap.ID)+"/manifest.json") {
 			continue
 		}

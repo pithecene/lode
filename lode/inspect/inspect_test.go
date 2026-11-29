@@ -192,6 +192,43 @@ func TestVerifyDataset_RejectsInvalidManifestObjects(t *testing.T) {
 	}
 }
 
+func TestVerifyDataset_DetectsPostMigrationProtocolRegression(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := lode.NewMemory()
+	ds, err := lode.Open(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := ds.Write(ctx, lode.R(lode.D{"day": "d1"}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ds.Write(ctx, lode.R(lode.D{"day": "d2"}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgradeCanonicalTo12(t, store, "datasets/events/segments/"+string(second.ID)+"/manifest.json")
+	if err := store.Delete(ctx, "datasets/events/partitions/day=d2/segments/"+string(second.ID)+"/reference"); err != nil {
+		t.Fatal(err)
+	}
+	_ = first
+
+	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events")
+	if err != nil {
+		t.Fatalf("VerifyDataset = %v", err)
+	}
+	if rep.Healthy() || rep.IndexComplete {
+		t.Fatalf("expected unhealthy regressed report, got %+v", rep)
+	}
+	hasRegression := slices.ContainsFunc(rep.Issues, func(iss inspect.Issue) bool {
+		return iss.Kind == "protocol-regression" && iss.SnapshotID == second.ID
+	})
+	if !hasRegression {
+		t.Fatalf("Issues = %+v, want protocol-regression for %s", rep.Issues, second.ID)
+	}
+}
+
 func downgradeToPreCanonical12(t *testing.T, store lode.Store, ds string, id lode.SnapshotID, part string) {
 	t.Helper()
 	canonKey := "datasets/" + ds + "/segments/" + string(id) + "/manifest.json"

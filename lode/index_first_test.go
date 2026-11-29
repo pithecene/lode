@@ -522,3 +522,162 @@ func TestIndexFirst_SelectiveRequestBudgets(t *testing.T) {
 			meter.lists.Load(), meter.expiredList.Load(), meter.listKeys.Load())
 	}
 }
+
+func TestIndexFirst_DekkerOrphanSweepAndSubMinuteWriterRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sweep before stage fences sub-minute writer before CAS", func(t *testing.T) {
+		mem := NewMemory()
+		base := openOn(t, mem, jsonl, hive("day"))
+		sweeper := openOn(t, mem, jsonl, hive("day"))
+		first, err := base.Write(t.Context(), R(D{"day": "d1", "n": 1}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		faulty := testutil.NewFaultStore(mem)
+		paused := false
+		faulty.SetBeforePut(func(p string) {
+			if !paused && strings.Contains(p, "/staged/") {
+				paused = true
+				time.Sleep(2 * time.Millisecond)
+				rep, sErr := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
+				if sErr != nil || rep.Orphans != 1 {
+					t.Errorf("Sweep(Grace=1ns) = %+v, %v; want 1 orphan reclaimed", rep, sErr)
+				}
+			}
+		})
+
+		racer := openOn(t, faulty, jsonl, hive("day"))
+		if _, wErr := racer.Write(t.Context(), R(D{"day": "d2", "n": 2}), nil); wErr == nil {
+			t.Fatal("expected writer fenced by sub-minute Sweep to abort before CAS")
+		}
+		latest, lErr := base.Latest(t.Context())
+		if lErr != nil || latest.ID != first.ID {
+			t.Fatalf("Latest after aborted write = %v, %v; want %s", latest, lErr, first.ID)
+		}
+		d2 := collect(t, base, partitionPath(t, "day=d2"), ManifestListOptions{RequireComplete: true})
+		if len(d2) != 0 {
+			t.Fatalf("Manifests(day=d2) = %v, want empty", refsOf(d2))
+		}
+	})
+
+	t.Run("sweep after stage spares in-flight writer objects within commit lease", func(t *testing.T) {
+		mem := NewMemory()
+		base := openOn(t, mem, jsonl, hive("day"))
+		sweeper := openOn(t, mem, jsonl, hive("day"))
+		if _, err := base.Write(t.Context(), R(D{"day": "d1", "n": 1}), nil); err != nil {
+			t.Fatal(err)
+		}
+
+		faulty := testutil.NewFaultStore(mem)
+		swept := false
+		faulty.SetAfterPut(func(p string, err error) {
+			if err == nil && !swept && strings.Contains(p, "/staged/") {
+				swept = true
+				time.Sleep(2 * time.Millisecond)
+				rep, sErr := sweeper.Sweep(t.Context(), SweepRequest{Grace: time.Nanosecond})
+				if sErr != nil || rep.Orphans != 0 {
+					t.Errorf("Sweep(Grace=1ns) after stage = %+v, %v; want 0 orphans deleted", rep, sErr)
+				}
+			}
+		})
+
+		racer := openOn(t, faulty, jsonl, hive("day"))
+		snap, wErr := racer.Write(t.Context(), R(D{"day": "d2", "n": 2}), nil)
+		if wErr != nil {
+			t.Fatalf("in-flight staged write failed: %v", wErr)
+		}
+		rows, rErr := base.Read(t.Context(), snap.ID)
+		if rErr != nil || len(rows) != 1 || rows[0]["day"] != "d2" {
+			t.Fatalf("Read(committed racer) = %v, %v; want intact d2 row", rows, rErr)
+		}
+	})
+}
+
+func TestIndexFirst_LegacyRegressionFailsClosed(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	mem := NewMemory()
+	ds := openOn(t, mem, jsonl, hive("day"))
+	first, err := ds.Write(ctx, R(D{"day": "d1", "n": 1}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openView, err := OpenReadOnly(Use(mem)).Records(ctx, "events", jsonl, WithLayout(Hive("day")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unstopped legacy v0.18.7 writer appending a format 1.2.0
+	// snapshot without partition references or partition_index="complete".
+	legacyID := idAt(time.Now().Add(time.Second))
+	legacyData := "datasets/events/partitions/day=d2/segments/" + string(legacyID) + "/data/data"
+	if err := mem.Put(ctx, legacyData, strings.NewReader(`{"day":"d2","n":2}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	legacyManifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.2.0","dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":19}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive","partition_keys":["day"]}`,
+		legacyID, first.ID, legacyData)
+	if err := mem.Put(ctx, "datasets/events/segments/"+string(legacyID)+"/manifest.json", strings.NewReader(legacyManifest)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(first.ID), string(legacyID)); err != nil {
+		t.Fatal(err)
+	}
+
+	var openViewErr error
+	for _, mErr := range openView.Manifests(ctx, partitionPath(t, "day=d2"), ManifestListOptions{RequireComplete: true}) {
+		if mErr != nil {
+			openViewErr = mErr
+			break
+		}
+	}
+	if !errors.Is(openViewErr, ErrIndexIncomplete) {
+		t.Fatalf("already-open view Manifests(RequireComplete) after legacy regression = %v, want ErrIndexIncomplete", openViewErr)
+	}
+	complete, cErr := openView.IndexComplete(ctx)
+	if cErr != nil || complete {
+		t.Fatalf("IndexComplete after legacy regression = %t, %v; want false, nil", complete, cErr)
+	}
+
+	freshView, err := OpenReadOnly(Use(mem)).Records(ctx, "events", jsonl, WithLayout(Hive("day")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var freshErr error
+	for _, mErr := range freshView.Manifests(ctx, partitionPath(t, "day=d2"), ManifestListOptions{RequireComplete: true}) {
+		if mErr != nil {
+			freshErr = mErr
+			break
+		}
+	}
+	if !errors.Is(freshErr, ErrIndexIncomplete) {
+		t.Fatalf("fresh view Manifests(RequireComplete) after legacy regression = %v, want ErrIndexIncomplete", freshErr)
+	}
+
+	if _, wErr := ds.Write(ctx, R(D{"day": "d3", "n": 3}), nil); !errors.Is(wErr, ErrSettingsMismatch) {
+		t.Fatalf("modern writer appending onto regressed 1.2.0 head = %v, want ErrSettingsMismatch", wErr)
+	}
+
+	// Simulate a rogue format 1.0.0 pre-canonical snapshot (partition manifest
+	// only) and verify Snapshot(id) falls back instead of failing open via
+	// HasCanonicalAll.
+	rogue10ID := idAt(time.Now().Add(2 * time.Second))
+	rogue10Data := "datasets/events/partitions/day=d4/segments/" + string(rogue10ID) + "/data/data"
+	if err := mem.Put(ctx, rogue10Data, strings.NewReader(`{"day":"d4","n":4}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	rogue10Manifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.0.0","dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":19}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive"}`,
+		rogue10ID, legacyID, rogue10Data)
+	if err := mem.Put(ctx, "datasets/events/partitions/day=d4/segments/"+string(rogue10ID)+"/manifest.json", strings.NewReader(rogue10Manifest)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(legacyID), string(rogue10ID)); err != nil {
+		t.Fatal(err)
+	}
+	loadedRogue, sErr := openView.Snapshot(ctx, rogue10ID)
+	if sErr != nil || loadedRogue.ID != rogue10ID {
+		t.Fatalf("Snapshot(rogue pre-canonical 1.0.0) = %v, %v; want %s", loadedRogue, sErr, rogue10ID)
+	}
+}

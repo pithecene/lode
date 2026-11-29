@@ -35,7 +35,8 @@ type Option interface {
 }
 
 type config struct {
-	flat bool
+	flat        bool
+	concurrency int
 }
 
 type optionFunc func(*config) error
@@ -46,6 +47,18 @@ func (f optionFunc) apply(cfg *config) error { return f(cfg) }
 func WithFlatPaths() Option {
 	return optionFunc(func(cfg *config) error {
 		cfg.flat = true
+		return nil
+	})
+}
+
+// WithMaxConcurrency bounds the number of concurrent store reads performed
+// during dataset inspection (default 64).
+func WithMaxConcurrency(n int) Option {
+	return optionFunc(func(cfg *config) error {
+		if n <= 0 {
+			return validate.Argument("WithMaxConcurrency: limit must be positive, got %d", n)
+		}
+		cfg.concurrency = n
 		return nil
 	})
 }
@@ -110,7 +123,7 @@ func VerifyDataset[S lode.ObjectStore](
 	if err != nil {
 		return nil, err
 	}
-	inv, err := datasetscan.Scan(ctx, readOnlyStore{ObjectStore: store}, id, cfg.flat)
+	inv, err := datasetscan.ScanWithConcurrency(ctx, readOnlyStore{ObjectStore: store}, id, cfg.flat, cfg.concurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +135,7 @@ func prepareVerify[S lode.ObjectStore](
 	id lode.DatasetID,
 	opts []Option,
 ) (config, lode.ObjectStore, error) {
-	var cfg config
+	cfg := config{concurrency: datasetscan.DefaultConcurrency}
 	store, err := datasetscan.ResolveStore("inspect", factory, id, func() error {
 		for _, opt := range opts {
 			if validate.Nil(opt) {

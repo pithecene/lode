@@ -1,6 +1,12 @@
 // Package maintain provides administrative format migration, index repair, and
 // head recovery operations for Lode datasets.
 //
+// Pre-1.3.0 writer and retention binaries cache dataset settings after opening
+// and cannot be fenced retroactively by manifest changes alone. Callers MUST
+// stop and exclude all pre-1.3.0 writers and retention processes before
+// running in-place migrations, or migrate into a new dataset namespace when
+// operational exclusion cannot be guaranteed.
+//
 // Experimental: this package is outside Lode's v1.0 compatibility promise
 // (docs/plans/V1_API_DECISIONS.md D13). Its API may change in any release until
 // it passes its stability gate.
@@ -15,8 +21,10 @@ import (
 
 	"github.com/pithecene/lode/internal/datasetlayout"
 	"github.com/pithecene/lode/internal/datasetscan"
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/partref"
 	"github.com/pithecene/lode/internal/retry"
+	"github.com/pithecene/lode/internal/storepath"
 	"github.com/pithecene/lode/internal/validate"
 	"github.com/pithecene/lode/lode"
 )
@@ -41,10 +49,12 @@ type Option interface {
 }
 
 type config struct {
-	flat      bool
-	dryRun    bool
-	codecDesc *string
-	retry     retry.Config
+	flat        bool
+	dryRun      bool
+	codecDesc   *string
+	targetHead  lode.SnapshotID
+	concurrency int
+	retry       retry.Config
 }
 
 type optionFunc func(*config) error
@@ -73,6 +83,30 @@ func WithDryRun() Option {
 func WithCodecDescription(desc string) Option {
 	return optionFunc(func(cfg *config) error {
 		cfg.codecDesc = &desc
+		return nil
+	})
+}
+
+// WithTargetHead selects the explicit terminal committed snapshot ID for
+// RecoverHead when multiple disconnected or forked lineage tips exist.
+func WithTargetHead(id lode.SnapshotID) Option {
+	return optionFunc(func(cfg *config) error {
+		if !storepath.Segment(string(id)) {
+			return validate.Argument("WithTargetHead: snapshot ID %q is not %s", id, storepath.SegmentRule)
+		}
+		cfg.targetHead = id
+		return nil
+	})
+}
+
+// WithMaxConcurrency bounds the number of concurrent store calls performed
+// during dataset scanning, promotion, and reference backfill (default 64).
+func WithMaxConcurrency(n int) Option {
+	return optionFunc(func(cfg *config) error {
+		if n <= 0 {
+			return validate.Argument("WithMaxConcurrency: limit must be positive, got %d", n)
+		}
+		cfg.concurrency = n
 		return nil
 	})
 }
@@ -143,7 +177,7 @@ func prepareStore[S lode.Store](
 	id lode.DatasetID,
 	opts []Option,
 ) (config, lode.Store, error) {
-	cfg := config{retry: retry.Default()}
+	cfg := config{concurrency: datasetscan.DefaultConcurrency, retry: retry.Default()}
 	store, err := datasetscan.ResolveStore("maintain", factory, id, func() error {
 		for _, opt := range opts {
 			if validate.Nil(opt) {
@@ -179,6 +213,36 @@ func putIdempotent(ctx context.Context, store lode.Store, key string, data []byt
 	return nil
 }
 
+const maintainFenceTimeout = 10 * time.Second
+
+func reconcileMaintainRemoval(
+	ctx context.Context,
+	store lode.Store,
+	pointerKey string,
+	writtenKeys []string,
+	writeErr error,
+) error {
+	checkCtx := ctx
+	var cancel context.CancelFunc
+	if writeErr != nil || ctx.Err() != nil {
+		checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), maintainFenceTimeout)
+		defer cancel()
+	}
+	_, _, fenceErr := datasetscan.ReadLatest(checkCtx, store, pointerKey)
+	if errors.Is(fenceErr, lode.ErrRemoved) {
+		cleanCtx, cCancel := context.WithTimeout(context.WithoutCancel(ctx), maintainFenceTimeout)
+		defer cCancel()
+		for _, k := range writtenKeys {
+			errs.IgnoreError(deleteIgnoreAbsent(cleanCtx, store, k))
+		}
+		return errors.Join(fenceErr, writeErr)
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return fenceErr
+}
+
 func completeStagedCommit(
 	ctx context.Context,
 	store lode.Store,
@@ -186,21 +250,36 @@ func completeStagedCommit(
 	ds lode.DatasetID,
 	staged *datasetscan.StagedPending,
 ) error {
+	pointerKey := g.LatestPointerPath(string(ds))
+	var written []string
+	var writeErr error
 	if staged.Manifest.FormatVersion == "1.3.0" && staged.Manifest.Partitioner == "hive" {
 		for _, part := range datasetscan.OwnedPartitions(g, ds, staged.ID, staged.Manifest.Objects) {
 			refBytes, err := partref.EncodeReference(string(ds), string(staged.ID), part)
 			if err != nil {
-				return err
+				writeErr = err
+				break
 			}
 			refKey := g.ReferencePathInPartition(string(ds), string(staged.ID), part)
+			written = append(written, refKey)
 			if err := putIdempotent(ctx, store, refKey, refBytes); err != nil {
-				return err
+				writeErr = err
+				break
 			}
 		}
 	}
-	canonKey := g.ManifestPath(string(ds), string(staged.ID))
-	if err := putIdempotent(ctx, store, canonKey, staged.RawBytes); err != nil {
-		return err
+	if writeErr == nil {
+		canonKey := g.ManifestPath(string(ds), string(staged.ID))
+		written = append(written, canonKey)
+		writeErr = putIdempotent(ctx, store, canonKey, staged.RawBytes)
+	}
+	if rErr := reconcileMaintainRemoval(ctx, store, pointerKey, written, writeErr); rErr != nil {
+		if errors.Is(rErr, lode.ErrRemoved) {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maintainFenceTimeout)
+			defer cancel()
+			errs.IgnoreError(deleteStagedDescending(cleanCtx, store, g, ds, staged))
+		}
+		return rErr
 	}
 	return deleteStagedDescending(ctx, store, g, ds, staged)
 }
