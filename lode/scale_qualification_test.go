@@ -283,8 +283,9 @@ func TestScaleQualification_SelectiveRetrievalIndependentOfDatasetSize(t *testin
 				t.Fatalf("scale=%d Lists=%d Pages=%d Keys=%d ExpiredLists=%d, want 1, 1, 10, 0",
 					scale, store.lists.Load(), store.listPages.Load(), store.listKeys.Load(), store.expiredLists.Load())
 			}
-			if store.gets.Load() != 13 {
-				t.Fatalf("scale=%d cold open + 5-event read Gets=%d, want 13", scale, store.gets.Load())
+			if store.gets.Load() != 13 || store.exists.Load() != 1 {
+				t.Fatalf("scale=%d cold open + 5-event read Gets=%d Exists=%d, want 13, 1",
+					scale, store.gets.Load(), store.exists.Load())
 			}
 
 			// Empty partition on existing dataset: 1 List (0 keys), 0 manifest Gets.
@@ -299,31 +300,108 @@ func TestScaleQualification_SelectiveRetrievalIndependentOfDatasetSize(t *testin
 				}
 				t.Fatal("unexpected item in empty partition")
 			}
-			if store.lists.Load() != 1 || store.listKeys.Load() != 0 || store.gets.Load() != 2 {
-				t.Fatalf("scale=%d empty partition Lists=%d Keys=%d Gets=%d, want 1, 0, 2",
-					scale, store.lists.Load(), store.listKeys.Load(), store.gets.Load())
+			if store.lists.Load() != 1 || store.listKeys.Load() != 0 || store.gets.Load() != 2 || store.exists.Load() != 1 {
+				t.Fatalf("scale=%d empty partition Lists=%d Keys=%d Gets=%d Exists=%d, want 1, 0, 2, 1",
+					scale, store.lists.Load(), store.listKeys.Load(), store.gets.Load(), store.exists.Load())
 			}
 
-			// Absent snapshot lookup: 0 List calls.
+			// Absent snapshot lookup: 0 List calls, 0 Exists calls.
 			store.resetMeters()
 			absent := idAt(time.Now().Add(-48 * time.Hour))
 			if _, sErr := view.Snapshot(ctx, absent); !errors.Is(sErr, ErrNotFound) {
 				t.Fatalf("Snapshot(absent) = %v, want ErrNotFound", sErr)
 			}
-			if store.lists.Load() != 0 {
-				t.Fatalf("scale=%d Snapshot(absent) Lists=%d, want 0", scale, store.lists.Load())
+			if store.lists.Load() != 0 || store.exists.Load() != 0 {
+				t.Fatalf("scale=%d Snapshot(absent) Lists=%d Exists=%d, want 0, 0",
+					scale, store.lists.Load(), store.exists.Load())
 			}
 
-			// Explicit-ID Expire of the 5 target snapshots: 0 List calls.
+			// Explicit-ID Expire of the 5 target snapshots: 0 List calls and O(K) Exists calls.
 			store.resetMeters()
 			rep, err := ds.Expire(ctx, ExpireRequest{IDs: targetIDs})
 			if err != nil || len(rep.Expired) != 5 {
 				t.Fatalf("Expire(IDs) = %+v, %v", rep, err)
 			}
-			if store.lists.Load() != 0 {
-				t.Fatalf("scale=%d Expire(IDs) Lists=%d, want 0", scale, store.lists.Load())
+			if store.lists.Load() != 0 || store.exists.Load() > 20 {
+				t.Fatalf("scale=%d Expire(IDs) Lists=%d Exists=%d, want 0 Lists and <= 20 Exists",
+					scale, store.lists.Load(), store.exists.Load())
 			}
 		})
+	}
+}
+
+func TestScaleQualification_QuarryFiveKeySubtreeWithSidecars(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, lastBG := newScaleHiveStore(100_000)
+	layout := Hive("source", "category", "day", "run_id", "event_type")
+
+	bootstrap := NewMemory()
+	bootDS, err := Open(Use(bootstrap)).Records(ctx, "quarry", jsonl, WithLayout(layout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootSnap, err := bootDS.Write(ctx, R(D{
+		"source": "web", "category": "events", "day": "2026-10-28", "run_id": "r-boot", "event_type": "item", "seq": 0,
+	}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootManifest := *bootSnap.Manifest
+	bootManifest.SnapshotID = lastBG
+	bootManifest.Objects = []ObjectRef{}
+	bootManifest.RowCount = 0
+	store.deleted.Store("datasets/quarry/segments/"+string(lastBG)+"/manifest.json", struct{}{})
+	writeManifestAt(t, store.overlay, "datasets/quarry/segments/"+string(lastBG)+"/manifest.json", &bootManifest)
+	rawMarker, err := readBytesTB(ctx, bootstrap, "datasets/quarry/index-complete.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.overlay.Put(ctx, "datasets/quarry/index-complete.json", strings.NewReader(string(rawMarker))); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.overlay.Put(ctx, "datasets/quarry/latest", strings.NewReader(string(lastBG))); err != nil {
+		t.Fatal(err)
+	}
+
+	ds, err := Open(Use(store)).Records(ctx, "quarry", jsonl, WithLayout(layout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventTypes := []string{"item", "item", "item", "artifact", "run_complete"}
+	for seq, et := range eventTypes {
+		if _, wErr := ds.Write(ctx, R(D{
+			"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-target", "event_type": et, "seq": seq + 1,
+		}), nil); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+	// Seed Quarry-style run sidecars under the 4-key run prefix.
+	runPrefix := "datasets/quarry/partitions/source=web/category=events/day=2026-11-28/run_id=r-target/files/"
+	for _, sidecar := range []string{"page.html", "page.html.meta.json", "screenshot.png", "screenshot.png.meta.json"} {
+		if pErr := store.overlay.Put(ctx, runPrefix+sidecar, strings.NewReader("sidecar")); pErr != nil {
+			t.Fatal(pErr)
+		}
+	}
+
+	store.resetMeters()
+	view, err := OpenReadOnly(Use(store)).Records(ctx, "quarry", jsonl, WithLayout(layout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPart, err := ParsePartitionPath("source=web/category=events/day=2026-11-28/run_id=r-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events := countPartitionEvents(ctx, t, view, runPart); events != 5 {
+		t.Fatalf("5-key subtree events = %d, want 5", events)
+	}
+	if store.lists.Load() != 1 || store.listPages.Load() != 1 || store.expiredLists.Load() != 0 {
+		t.Fatalf("5-key subtree Lists=%d Pages=%d ExpiredLists=%d, want 1, 1, 0",
+			store.lists.Load(), store.listPages.Load(), store.expiredLists.Load())
+	}
+	if store.gets.Load() != 13 || store.exists.Load() != 1 {
+		t.Fatalf("5-key subtree Gets=%d Exists=%d, want 13, 1", store.gets.Load(), store.exists.Load())
 	}
 }
 

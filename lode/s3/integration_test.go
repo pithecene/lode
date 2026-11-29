@@ -23,6 +23,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/pithecene/lode/lode"
+	"github.com/pithecene/lode/lode/inspect"
+	"github.com/pithecene/lode/lode/maintain"
 )
 
 // flagIntegration gates integration tests that require running S3 services.
@@ -462,4 +464,69 @@ func putIntegrationObject(t *testing.T, store *Store, key string, data []byte) {
 	if err := store.Put(t.Context(), key, bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestIntegration_HiveIndexFirstSelectiveRetrievalAndMigration(t *testing.T) {
+	t.Parallel()
+	forEachBucket(t, func(t *testing.T, store *Store) {
+		ctx := t.Context()
+		layout := lode.Hive("day", "run_id")
+		ds, err := lode.Open(lode.Use(store)).Records(ctx, "quarry", lode.JSONL[lode.D](), lode.WithLayout(layout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bg, err := ds.Write(ctx, lode.R(lode.D{"day": "2026-11-27", "run_id": "r-bg", "seq": 1}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := ds.Write(ctx, lode.R(lode.D{"day": "2026-11-28", "run_id": "r-target", "seq": 2}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		view, err := lode.OpenReadOnly(lode.Use(store)).Records(ctx, "quarry", lode.JSONL[lode.D](), lode.WithLayout(layout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetPart, err := lode.ParsePartitionPath("day=2026-11-28/run_id=r-target")
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched := 0
+		for loaded, mErr := range view.Manifests(ctx, targetPart, lode.ManifestListOptions{RequireComplete: true}) {
+			if mErr != nil {
+				t.Fatalf("Manifests(target) = %v", mErr)
+			}
+			if loaded.Ref.ID != target.ID {
+				t.Fatalf("got snapshot %s, want %s", loaded.Ref.ID, target.ID)
+			}
+			matched++
+		}
+		if matched != 1 {
+			t.Fatalf("matched = %d, want 1", matched)
+		}
+
+		emptyPart, err := lode.ParsePartitionPath("day=2026-11-28/run_id=r-empty")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mErr := range view.Manifests(ctx, emptyPart, lode.ManifestListOptions{RequireComplete: true}) {
+			if mErr != nil {
+				t.Fatalf("Manifests(empty) = %v, want nil", mErr)
+			}
+			t.Fatal("unexpected manifest in empty partition")
+		}
+
+		if _, err := ds.Expire(ctx, lode.ExpireRequest{IDs: []lode.SnapshotID{bg.ID}}); err != nil {
+			t.Fatalf("Expire(bg) = %v", err)
+		}
+		audit, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "quarry")
+		if err != nil || !audit.Healthy() || !audit.IndexComplete {
+			t.Fatalf("VerifyDataset = %+v, %v", audit, err)
+		}
+		mig, err := maintain.MigrateIndexFirst(ctx, lode.Use(store), "quarry")
+		if err != nil || !mig.AlreadyMigrated {
+			t.Fatalf("MigrateIndexFirst(already migrated) = %+v, %v", mig, err)
+		}
+	})
 }

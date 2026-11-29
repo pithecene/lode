@@ -171,3 +171,57 @@ func (c *requestCounter) report(b *testing.B) {
 	}
 	b.ReportMetric(float64(total)/float64(b.N), "requests/op")
 }
+
+// BenchmarkS3_HiveSelectiveRetrieval measures selective retrieval of a 5-commit
+// Hive partition against background commits on real S3-compatible services.
+func BenchmarkS3_HiveSelectiveRetrieval(b *testing.B) {
+	skipBenchIfNoS3(b)
+	layout := lode.Hive("day", "run_id")
+	targetPart, err := lode.ParsePartitionPath("day=2026-11-28/run_id=r-target")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, backend := range benchBackends {
+		b.Run(backend.name, func(b *testing.B) {
+			root, requests := countedRoot(b, backend.newClient)
+			ds, err := root.Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range 25 {
+				if _, wErr := ds.Write(b.Context(), lode.R(lode.D{"day": "2026-11-27", "run_id": fmt.Sprintf("r-bg-%02d", i), "seq": i}), nil); wErr != nil {
+					b.Fatal(wErr)
+				}
+			}
+			for i := range 5 {
+				if _, wErr := ds.Write(b.Context(), lode.R(lode.D{"day": "2026-11-28", "run_id": "r-target", "seq": i}), nil); wErr != nil {
+					b.Fatal(wErr)
+				}
+			}
+			view, err := ds.View(b.Context())
+			if err != nil {
+				b.Fatal(err)
+			}
+			requests.reset()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				count := 0
+				for loaded, mErr := range view.Manifests(b.Context(), targetPart, lode.ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
+					if mErr != nil {
+						b.Fatal(mErr)
+					}
+					if _, rErr := view.Read(b.Context(), loaded.Ref.ID); rErr != nil {
+						b.Fatal(rErr)
+					}
+					count++
+				}
+				if count != 5 {
+					b.Fatalf("count = %d, want 5", count)
+				}
+			}
+			b.StopTimer()
+			requests.report(b)
+		})
+	}
+}
