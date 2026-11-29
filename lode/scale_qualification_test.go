@@ -159,7 +159,7 @@ func (s *scaleHiveStore) List(ctx context.Context, prefix string) ([]string, err
 	return out, nil
 }
 
-func seedScaleDataset(t testing.TB, nSnapshots int) (*scaleHiveStore, *Records[D], []SnapshotID) {
+func openBootstrappedScaleHiveDataset(t testing.TB, nSnapshots int, layout Layout, bootRecord D) (*scaleHiveStore, *Records[D]) {
 	t.Helper()
 	ctx := t.Context()
 	store, lastBG := newScaleHiveStore(nSnapshots)
@@ -167,12 +167,11 @@ func seedScaleDataset(t testing.TB, nSnapshots int) (*scaleHiveStore, *Records[D
 	// Seed the latest background snapshot with a valid 1.3.0 canonical manifest,
 	// pointer, and index-complete marker so real commits append cleanly on top.
 	bootstrap := NewMemory()
-	layout := Hive("source", "category", "day", "run_id")
 	bootDS, err := Open(Use(bootstrap)).Records(ctx, "quarry", jsonl, WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	bootSnap, err := bootDS.Write(ctx, R(D{"source": "web", "category": "events", "day": "2026-10-28", "run_id": "r-boot", "seq": 0}), nil)
+	bootSnap, err := bootDS.Write(ctx, R(bootRecord), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +196,16 @@ func seedScaleDataset(t testing.TB, nSnapshots int) (*scaleHiveStore, *Records[D
 	if err != nil {
 		t.Fatal(err)
 	}
-	targetIDs := writeTargetRunCommits(ctx, t, ds, "r-head")
+	return store, ds
+}
+
+func seedScaleDataset(t testing.TB, nSnapshots int) (*scaleHiveStore, *Records[D], []SnapshotID) {
+	t.Helper()
+	layout := Hive("source", "category", "day", "run_id")
+	store, ds := openBootstrappedScaleHiveDataset(t, nSnapshots, layout, D{
+		"source": "web", "category": "events", "day": "2026-10-28", "run_id": "r-boot", "seq": 0,
+	})
+	targetIDs := writeTargetRunCommits(t.Context(), t, ds, "r-head")
 	return store, ds, targetIDs
 }
 
@@ -333,41 +341,10 @@ func TestScaleQualification_SelectiveRetrievalIndependentOfDatasetSize(t *testin
 func TestScaleQualification_QuarryFiveKeySubtreeWithSidecars(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	store, lastBG := newScaleHiveStore(100_000)
 	layout := Hive("source", "category", "day", "run_id", "event_type")
-
-	bootstrap := NewMemory()
-	bootDS, err := Open(Use(bootstrap)).Records(ctx, "quarry", jsonl, WithLayout(layout))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootSnap, err := bootDS.Write(ctx, R(D{
+	store, ds := openBootstrappedScaleHiveDataset(t, 100_000, layout, D{
 		"source": "web", "category": "events", "day": "2026-10-28", "run_id": "r-boot", "event_type": "item", "seq": 0,
-	}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootManifest := *bootSnap.Manifest
-	bootManifest.SnapshotID = lastBG
-	bootManifest.Objects = []ObjectRef{}
-	bootManifest.RowCount = 0
-	store.deleted.Store("datasets/quarry/segments/"+string(lastBG)+"/manifest.json", struct{}{})
-	writeManifestAt(t, store.overlay, "datasets/quarry/segments/"+string(lastBG)+"/manifest.json", &bootManifest)
-	rawMarker, err := readBytesTB(ctx, bootstrap, "datasets/quarry/index-complete.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.overlay.Put(ctx, "datasets/quarry/index-complete.json", strings.NewReader(string(rawMarker))); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.overlay.Put(ctx, "datasets/quarry/latest", strings.NewReader(string(lastBG))); err != nil {
-		t.Fatal(err)
-	}
-
-	ds, err := Open(Use(store)).Records(ctx, "quarry", jsonl, WithLayout(layout))
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	eventTypes := []string{"item", "item", "item", "artifact", "run_complete"}
 	for seq, et := range eventTypes {
 		if _, wErr := ds.Write(ctx, R(D{
