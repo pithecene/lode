@@ -180,10 +180,11 @@ func (d *dataset) expiryListing(ctx context.Context, sel selection) (expiryListi
 		if !d.layout.supportsPartitions() {
 			return d.directExpiryListing(ctx, sel.byTombstone)
 		}
-		if err := d.refreshIndexComplete(ctx); err != nil {
+		ok, err := d.hasCanonicalAll(ctx)
+		if err != nil {
 			return expiryListing{}, err
 		}
-		if d.indexComplete.Load() {
+		if ok {
 			return d.directExpiryListing(ctx, sel.byTombstone)
 		}
 	}

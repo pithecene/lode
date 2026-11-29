@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -307,11 +308,12 @@ func codecOf[T any](c Codec[T]) codecIdentity {
 }
 
 type datasetKind struct {
-	id            DatasetID
-	paths         *pathLayout
-	store         Store
-	expired       tombstones
-	indexComplete *atomic.Bool
+	id                   DatasetID
+	paths                *pathLayout
+	store                Store
+	expired              tombstones
+	indexComplete        *atomic.Bool
+	verifiedCompleteHead *atomic.Pointer[SnapshotID]
 }
 
 func newDatasetKind(id DatasetID, l *pathLayout, store Store) datasetKind {
@@ -322,6 +324,14 @@ func (k datasetKind) HasCanonicalAll(ctx context.Context) (bool, error) {
 	if !k.paths.supportsPartitions() {
 		return true, nil
 	}
+	ok, err := k.hasIndexMarker(ctx)
+	if err != nil || !ok {
+		return false, err
+	}
+	return k.pointerPreservesCanonicalAll(ctx)
+}
+
+func (k datasetKind) hasIndexMarker(ctx context.Context) (bool, error) {
 	if k.indexComplete != nil && k.indexComplete.Load() {
 		return true, nil
 	}
@@ -333,6 +343,58 @@ func (k datasetKind) HasCanonicalAll(ctx context.Context) (bool, error) {
 		k.indexComplete.Store(true)
 	}
 	return ok, nil
+}
+
+func (k datasetKind) pointerPreservesCanonicalAll(ctx context.Context) (bool, error) {
+	rc, err := k.store.Get(ctx, k.paths.latestPointerPath(k.id))
+	if errors.Is(err, ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	raw, readErr := io.ReadAll(rc)
+	errs.DiscardClose(rc)
+	if readErr != nil {
+		return false, readErr
+	}
+	pointed := SnapshotID(strings.TrimSpace(string(raw)))
+	if pointed == "" || pointed == history.RemovedPointer || !history.IsGeneratedID(pointed) {
+		return true, nil
+	}
+	if k.verifiedCompleteHead != nil {
+		if cur := k.verifiedCompleteHead.Load(); cur != nil && *cur == pointed {
+			return true, nil
+		}
+	}
+	return k.inspectPointedCanonical(ctx, pointed)
+}
+
+func (k datasetKind) inspectPointedCanonical(ctx context.Context, pointed SnapshotID) (bool, error) {
+	mrc, mErr := k.store.Get(ctx, k.ManifestPath(pointed))
+	if errors.Is(mErr, ErrNotFound) {
+		staged, sErr := k.store.Exists(ctx, k.StagedAttemptPath(pointed, 0))
+		if sErr != nil {
+			return false, sErr
+		}
+		return staged, nil
+	}
+	if mErr != nil {
+		return false, mErr
+	}
+	defer func() { errs.DiscardClose(mrc) }()
+	m, dErr := k.Decode(pointed, mrc)
+	if dErr != nil {
+		return false, dErr
+	}
+	if m.PartitionIndex != PartitionIndexComplete {
+		return false, nil
+	}
+	if k.verifiedCompleteHead != nil {
+		copied := pointed
+		k.verifiedCompleteHead.Store(&copied)
+	}
+	return true, nil
 }
 
 func (k datasetKind) CanonicalSnapshotsPrefix(ctx context.Context) (string, bool, error) {
@@ -453,8 +515,16 @@ func newDataset(id DatasetID, store Store, l *pathLayout, sem chan struct{}) *da
 	}
 	kind := newDatasetKind(id, l, store)
 	kind.indexComplete = &d.indexComplete
+	kind.verifiedCompleteHead = &d.verifiedCompleteHead
 	d.history = history.New(store, kind, l.latestPointerPath(id), "manifest", historyErrors)
 	return d
+}
+
+func (d *dataset) hasCanonicalAll(ctx context.Context) (bool, error) {
+	kind := newDatasetKind(d.id, d.layout, d.store)
+	kind.indexComplete = &d.indexComplete
+	kind.verifiedCompleteHead = &d.verifiedCompleteHead
+	return kind.HasCanonicalAll(ctx)
 }
 
 func (d *dataset) rememberCompleteHead(id SnapshotID) {
@@ -602,10 +672,10 @@ func findSnapshot(ctx context.Context, candidates []*dataset, id SnapshotID) (*S
 
 func allCanonicalCandidates(ctx context.Context, candidates []*dataset) bool {
 	for _, c := range candidates {
-		if !c.layout.supportsPartitions() || (c.readOnly && c.indexComplete.Load()) {
+		if !c.layout.supportsPartitions() {
 			continue
 		}
-		if err := c.refreshIndexComplete(ctx); err != nil || !c.indexComplete.Load() {
+		if ok, err := c.hasCanonicalAll(ctx); err != nil || !ok {
 			return false
 		}
 	}

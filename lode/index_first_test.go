@@ -653,4 +653,25 @@ func TestIndexFirst_LegacyRegressionFailsClosed(t *testing.T) {
 	if _, wErr := ds.Write(ctx, R(D{"day": "d3", "n": 3}), nil); !errors.Is(wErr, ErrSettingsMismatch) {
 		t.Fatalf("modern writer appending onto regressed 1.2.0 head = %v, want ErrSettingsMismatch", wErr)
 	}
+
+	// Simulate a rogue format 1.0.0 pre-canonical snapshot (partition manifest
+	// only) and verify Snapshot(id) falls back instead of failing open via
+	// HasCanonicalAll.
+	rogue10ID := idAt(time.Now().Add(2 * time.Second))
+	rogue10Data := "datasets/events/partitions/day=d4/segments/" + string(rogue10ID) + "/data/data"
+	if err := mem.Put(ctx, rogue10Data, strings.NewReader(`{"day":"d4","n":4}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	rogue10Manifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.0.0","dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":19}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive"}`,
+		rogue10ID, legacyID, rogue10Data)
+	if err := mem.Put(ctx, "datasets/events/partitions/day=d4/segments/"+string(rogue10ID)+"/manifest.json", strings.NewReader(rogue10Manifest)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(legacyID), string(rogue10ID)); err != nil {
+		t.Fatal(err)
+	}
+	loadedRogue, sErr := openView.Snapshot(ctx, rogue10ID)
+	if sErr != nil || loadedRogue.ID != rogue10ID {
+		t.Fatalf("Snapshot(rogue pre-canonical 1.0.0) = %v, %v; want %s", loadedRogue, sErr, rogue10ID)
+	}
 }
