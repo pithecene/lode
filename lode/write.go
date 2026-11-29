@@ -106,19 +106,32 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 }
 
 func (d *writer) ensureIndexComplete(ctx context.Context) error {
-	if err := d.refreshIndexComplete(ctx); err != nil {
+	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check must precede conditional restoration
 		return err
 	}
-	if !d.indexComplete && d.completeHead != nil {
-		if err := d.persistIndexComplete(ctx, d.completeHead.SnapshotID, d.completeHead.CreatedAt, false); err != nil {
-			return err
-		}
+	if d.indexComplete || d.completeHead == nil {
+		return nil
+	}
+	err := d.persistIndexComplete(ctx, d.completeHead.SnapshotID, d.completeHead.CreatedAt, false)
+	if err == nil {
 		d.indexComplete = true
 	}
-	return nil
+	return err
 }
 
 func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) error {
+	if err := d.verifyPendingParent(ctx, parent); err != nil { //nolint:errjoin // reason: CompletePending must not publish an aborted or incomplete parent
+		return err
+	}
+	err := d.history.CompletePending(ctx, parent)
+	if err == nil {
+		d.pendingHead = ""
+		d.pendingManifest = nil
+	}
+	return err
+}
+
+func (d *writer) verifyPendingParent(ctx context.Context, parent SnapshotID) error {
 	aborted, err := d.store.Exists(ctx, d.layout.abortedPath(d.id, parent))
 	if err != nil {
 		return fmt.Errorf("failed to check pending parent abort marker: %w", err)
@@ -126,15 +139,7 @@ func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) e
 	if aborted {
 		return fmt.Errorf("lode: pending parent %s was aborted by sweep: %w", parent, ErrHeadUncommitted)
 	}
-	if err := d.verifyPendingObjects(ctx, parent, d.pendingManifest); err != nil {
-		return err
-	}
-	if err := d.history.CompletePending(ctx, parent); err != nil {
-		return err
-	}
-	d.pendingHead = ""
-	d.pendingManifest = nil
-	return nil
+	return d.verifyPendingObjects(ctx, parent, d.pendingManifest)
 }
 
 func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m *Manifest) error {
