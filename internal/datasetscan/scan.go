@@ -25,6 +25,7 @@ import (
 // HeadState classifies the dataset's latest pointer state.
 type HeadState string
 
+// HeadState values report whether latest is committed, pending, or absent.
 const (
 	HeadCommitted            HeadState = "committed"
 	HeadPendingRecoverable   HeadState = "pending-recoverable"
@@ -224,7 +225,11 @@ func (inv *Inventory) finishCollect(ctx context.Context, store lode.ObjectStore,
 	if err := inv.resolveHead(ctx, store, hasPointer); err != nil {
 		return err
 	}
-	inv.computeCompletenessAndOrphans(keys)
+	contradicted, err := inv.verifyTombstoneCopies(ctx, store)
+	if err != nil {
+		return err
+	}
+	inv.computeCompletenessAndOrphans(keys, contradicted)
 	return nil
 }
 
@@ -307,11 +312,11 @@ func (inv *Inventory) loadTombstone(ctx context.Context, store lode.ObjectStore,
 		return err
 	}
 	t, vErr := DecodeTombstone(raw, id)
-	if vErr != nil {
+	if vErr == nil {
+		inv.Tombstones[id] = t
+	} else {
 		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-tombstone", Path: key, SnapshotID: id, Detail: vErr.Error()})
-		return nil
 	}
-	inv.Tombstones[id] = t
 	return nil
 }
 
@@ -324,12 +329,12 @@ func (inv *Inventory) loadCanonicalManifest(ctx context.Context, store lode.Obje
 		return err
 	}
 	m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
-	if vErr != nil {
+	if vErr == nil {
+		inv.Canonical[id] = m
+		inv.Live[id] = m
+	} else {
 		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: key, SnapshotID: id, Detail: vErr.Error()})
-		return nil
 	}
-	inv.Canonical[id] = m
-	inv.Live[id] = m
 	return nil
 }
 
@@ -341,14 +346,14 @@ func (inv *Inventory) loadReference(ctx context.Context, store lode.ObjectStore,
 	if err != nil {
 		return err
 	}
-	if _, vErr := partref.DecodeReference(raw, string(inv.DatasetID), string(id), part); vErr != nil {
+	if _, vErr := partref.DecodeReference(raw, string(inv.DatasetID), string(id), part); vErr == nil {
+		if inv.RefsBySnap[id] == nil {
+			inv.RefsBySnap[id] = make(map[string]struct{})
+		}
+		inv.RefsBySnap[id][part] = struct{}{}
+	} else {
 		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-reference", Path: key, SnapshotID: id, Detail: vErr.Error()})
-		return nil
 	}
-	if inv.RefsBySnap[id] == nil {
-		inv.RefsBySnap[id] = make(map[string]struct{})
-	}
-	inv.RefsBySnap[id][part] = struct{}{}
 	return nil
 }
 
@@ -396,11 +401,11 @@ func (inv *Inventory) checkIndexMarker(ctx context.Context, store lode.ObjectSto
 		return err
 	}
 	inv.IndexMarkerPresent = true
-	if _, vErr := partref.DecodeIndexComplete(raw, string(inv.DatasetID)); vErr != nil {
+	if _, vErr := partref.DecodeIndexComplete(raw, string(inv.DatasetID)); vErr == nil {
+		inv.IndexMarkerValid = true
+	} else {
 		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-index-marker", Path: markerKey, Detail: vErr.Error()})
-		return nil
 	}
-	inv.IndexMarkerValid = true
 	return nil
 }
 
@@ -425,10 +430,10 @@ func (inv *Inventory) resolveHead(ctx context.Context, store lode.ObjectStore, h
 	}
 	if !aborted {
 		staged, sErr := ProbeStaged(ctx, store, inv.DatasetID, inv.HeadID, inv.Flat)
-		if sErr != nil {
+		if sErr != nil && !errors.Is(sErr, lode.ErrNotFound) {
 			return sErr
 		}
-		if staged != nil {
+		if sErr == nil {
 			inv.HeadState = HeadPendingRecoverable
 			inv.StagedHead = staged
 			if !inv.Partitioned && staged.Manifest.Partitioner == "hive" {
@@ -442,7 +447,8 @@ func (inv *Inventory) resolveHead(ctx context.Context, store lode.ObjectStore, h
 	return nil
 }
 
-// ProbeStaged probes per-attempt staged manifests (0..k) or legacy staged/<id>.json.
+// ProbeStaged probes per-attempt staged manifests (0..k) or legacy
+// staged/<id>.json, returning lode.ErrNotFound when neither exists.
 func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID, id lode.SnapshotID, flat bool) (*StagedPending, error) {
 	g := datasetlayout.NewGrammar(flat, false)
 	var latestRaw []byte
@@ -468,7 +474,7 @@ func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID,
 	}
 	legacyRaw, err := ReadBytes(ctx, store, g.StagedManifestPath(string(ds), string(id)))
 	if errors.Is(err, lode.ErrNotFound) {
-		return nil, nil
+		return nil, lode.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -480,19 +486,89 @@ func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID,
 	return &StagedPending{ID: id, HighestSlot: -1, RawBytes: legacyRaw, Manifest: m}, nil
 }
 
-func (inv *Inventory) computeCompletenessAndOrphans(keys []string) {
+func (inv *Inventory) verifyTombstoneCopies(ctx context.Context, store lode.ObjectStore) (map[lode.SnapshotID]struct{}, error) {
+	contradicted := make(map[lode.SnapshotID]struct{})
+	ds := string(inv.DatasetID)
+	for id, t := range inv.Tombstones {
+		tombPath := inv.Grammar.TombstonePath(ds, string(id))
+		if m, ok := inv.Canonical[id]; ok && !TombstoneDescribes(t, m) {
+			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: "tombstone does not match canonical manifest"})
+			contradicted[id] = struct{}{}
+			continue
+		}
+		if !inv.Partitioned {
+			continue
+		}
+		bad, err := inv.checkLegacyTombstoneCopies(ctx, store, id, t, tombPath)
+		if err != nil {
+			return nil, err
+		}
+		if bad {
+			contradicted[id] = struct{}{}
+		}
+	}
+	return contradicted, nil
+}
+
+func (inv *Inventory) checkLegacyTombstoneCopies(
+	ctx context.Context,
+	store lode.ObjectStore,
+	id lode.SnapshotID,
+	t Tombstone,
+	tombPath string,
+) (bool, error) {
+	ds := string(inv.DatasetID)
+	candidates := slices.Clone(inv.LegacyPartManifest[id])
+	allRefs := append(slices.Clone(t.Objects), pathsToObjectRefs(inv.DataBySnap[id])...)
+	for _, part := range OwnedPartitions(inv.Grammar, inv.DatasetID, id, allRefs) {
+		p := inv.Grammar.ManifestPathInPartition(ds, string(id), part)
+		if !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
+	}
+	slices.Sort(candidates)
+	for _, p := range candidates {
+		raw, err := ReadBytes(ctx, store, p)
+		if errors.Is(err, lode.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+		if vErr == nil && TombstoneDescribes(t, m) {
+			continue
+		}
+		detail := "tombstone does not match partition manifest"
+		if vErr != nil {
+			detail = vErr.Error()
+		}
+		inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: detail})
+		return true, nil
+	}
+	return false, nil
+}
+
+func pathsToObjectRefs(paths []string) []lode.ObjectRef {
+	refs := make([]lode.ObjectRef, len(paths))
+	for i, p := range paths {
+		refs[i] = lode.ObjectRef{Path: p}
+	}
+	return refs
+}
+
+func (inv *Inventory) computeCompletenessAndOrphans(keys []string, contradicted map[lode.SnapshotID]struct{}) {
 	versions := make(map[string]struct{})
 	protocols := make(map[string]struct{})
 
 	var liveIDs []lode.SnapshotID
-	for id, t := range inv.Tombstones {
+	for id := range inv.Tombstones {
+		if _, bad := contradicted[id]; bad {
+			continue
+		}
 		_, hasCanon := inv.Canonical[id]
 		hasPart := len(inv.LegacyPartManifest[id]) > 0 || len(inv.RefsBySnap[id]) > 0
 		hasData := len(inv.DataBySnap[id]) > 0
-		if m, ok := inv.Canonical[id]; ok && !TombstoneDescribes(t, m) {
-			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: inv.Grammar.TombstonePath(string(inv.DatasetID), string(id)), SnapshotID: id, Detail: "tombstone does not match canonical manifest"})
-			continue
-		}
 		delete(inv.Live, id)
 		if hasCanon || hasPart || hasData {
 			inv.IncompleteExpiries = append(inv.IncompleteExpiries, id)
@@ -592,7 +668,28 @@ func DecodeManifestBytes(data []byte, wantDS lode.DatasetID, wantSnap lode.Snaps
 	if err := validate.FirstInvalid(checks); err != nil {
 		return nil, err
 	}
+	if err := validateManifestObjects(m.Objects); err != nil {
+		return nil, err
+	}
 	return &m, checkManifestVersion(&m)
+}
+
+func validateManifestObjects(objects []lode.ObjectRef) error {
+	for i, obj := range objects {
+		if key, ok := storepath.Key(obj.Path); !ok || key != obj.Path {
+			return &validate.ManifestError{
+				Field:   fmt.Sprintf("objects[%d].path", i),
+				Message: fmt.Sprintf("invalid object path %q", obj.Path),
+			}
+		}
+		if obj.SizeBytes < 0 {
+			return &validate.ManifestError{
+				Field:   fmt.Sprintf("objects[%d].size_bytes", i),
+				Message: "must be non-negative",
+			}
+		}
+	}
+	return nil
 }
 
 func checkManifestVersion(m *lode.Manifest) error {

@@ -285,6 +285,8 @@ type writer struct {
 	retry           retry.Config
 	verifiedHead    SnapshotID
 	pendingHead     SnapshotID
+	pendingManifest *Manifest
+	completeHead    *Manifest
 	abortCheckAfter *time.Duration
 	// writes are the components a write uses: the caller's, or the head's
 	// under WithRecordedComponents. The dataset's components stay the

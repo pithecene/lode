@@ -30,6 +30,7 @@ const (
 // PathKind identifies what the leaf of a parsed dataset path names.
 type PathKind int
 
+// PathKind values classify parsed dataset storage keys.
 const (
 	OtherPath PathKind = iota
 	ManifestLeaf

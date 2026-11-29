@@ -449,6 +449,15 @@ func (d *dataset) Manifests(ctx context.Context, partition PartitionPath, opts M
 				return
 			}
 			if !d.indexComplete {
+				committed, err := d.history.HasCommitted(ctx)
+				if err != nil {
+					yield(LoadedManifest{}, err)
+					return
+				}
+				if !committed {
+					yield(LoadedManifest{}, ErrNotFound)
+					return
+				}
 				yield(LoadedManifest{}, fmt.Errorf("lode: dataset %s: %w", d.id, ErrIndexIncomplete))
 				return
 			}
@@ -604,21 +613,36 @@ type prefetch struct {
 	loads           sync.WaitGroup
 }
 
+func (p *prefetch) acquireSlot() (func(), bool) {
+	if p.d.sem == nil {
+		return func() {}, true
+	}
+	release := func() { <-p.d.sem }
+	select {
+	case p.d.sem <- struct{}{}:
+		return release, true
+	default:
+	}
+	select {
+	case p.d.sem <- struct{}{}:
+		return release, true
+	case <-p.ctx.Done():
+		return nil, false
+	}
+}
+
 // startLoad starts loading m. The outcome channel holds one value, so the
 // load can send its outcome after the listing stops receiving, and the
 // listing's wait for its loads never blocks on an unread send.
 func (p *prefetch) startLoad(m listedManifest) chan windowLoad {
 	done := make(chan windowLoad, 1)
 	p.loads.Go(func() {
-		if p.d.sem != nil {
-			select {
-			case p.d.sem <- struct{}{}:
-				defer func() { <-p.d.sem }()
-			case <-p.ctx.Done():
-				done <- windowLoad{err: p.ctx.Err()}
-				return
-			}
+		release, ok := p.acquireSlot()
+		if !ok {
+			done <- windowLoad{err: p.ctx.Err()}
+			return
 		}
+		defer release()
 		done <- p.d.loadWindowed(p.ctx, p.partitionFilter, m, p.tombstoned)
 	})
 	return done

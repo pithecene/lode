@@ -78,7 +78,7 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 			}
 		}
 		if parent != "" && d.layout.supportsPartitions() {
-			if err := d.refreshIndexComplete(ctx); err != nil {
+			if err := d.ensureIndexComplete(ctx); err != nil {
 				return err
 			}
 		}
@@ -96,7 +96,7 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		return nil, err
 	}
 	if d.layout.supportsPartitions() && !d.indexComplete && manifest.PartitionIndex == PartitionIndexComplete {
-		if err := d.persistIndexComplete(ctx, p.id, manifest.CreatedAt); err != nil {
+		if err := d.persistIndexComplete(ctx, p.id, manifest.CreatedAt, true); err != nil {
 			return nil, err
 		}
 		d.indexComplete = true
@@ -105,7 +105,33 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 	return &Snapshot{ID: p.id, Manifest: manifest}, nil
 }
 
+func (d *writer) ensureIndexComplete(ctx context.Context) error {
+	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check must precede conditional restoration
+		return err
+	}
+	if d.indexComplete || d.completeHead == nil {
+		return nil
+	}
+	err := d.persistIndexComplete(ctx, d.completeHead.SnapshotID, d.completeHead.CreatedAt, false)
+	if err == nil {
+		d.indexComplete = true
+	}
+	return err
+}
+
 func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) error {
+	if err := d.verifyPendingParent(ctx, parent); err != nil { //nolint:errjoin // reason: CompletePending must not publish an aborted or incomplete parent
+		return err
+	}
+	err := d.history.CompletePending(ctx, parent)
+	if err == nil {
+		d.pendingHead = ""
+		d.pendingManifest = nil
+	}
+	return err
+}
+
+func (d *writer) verifyPendingParent(ctx context.Context, parent SnapshotID) error {
 	aborted, err := d.store.Exists(ctx, d.layout.abortedPath(d.id, parent))
 	if err != nil {
 		return fmt.Errorf("failed to check pending parent abort marker: %w", err)
@@ -113,10 +139,29 @@ func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) e
 	if aborted {
 		return fmt.Errorf("lode: pending parent %s was aborted by sweep: %w", parent, ErrHeadUncommitted)
 	}
-	if err := d.history.CompletePending(ctx, parent); err != nil {
-		return err
+	return d.verifyPendingObjects(ctx, parent, d.pendingManifest)
+}
+
+func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m *Manifest) error {
+	if m == nil || len(m.Objects) == 0 {
+		return nil
 	}
-	d.pendingHead = ""
+	committed, err := d.store.Exists(ctx, d.layout.manifestPath(d.id, parent))
+	if err != nil {
+		return fmt.Errorf("failed to check pending parent manifest: %w", err)
+	}
+	if committed {
+		return nil
+	}
+	for _, obj := range m.Objects {
+		ok, err := d.store.Exists(ctx, obj.Path)
+		if err != nil {
+			return fmt.Errorf("failed to check pending parent object %s: %w", obj.Path, err)
+		}
+		if !ok {
+			return fmt.Errorf("lode: pending parent %s is missing data object %s: %w", parent, obj.Path, ErrHeadUncommitted)
+		}
+	}
 	return nil
 }
 
@@ -163,7 +208,7 @@ func (d *writer) reconcileAbortedAfterPublish(ctx context.Context, p *pendingSna
 	return fmt.Errorf("lode: commit %s was aborted by sweep", p.id)
 }
 
-func (d *writer) persistIndexComplete(ctx context.Context, id SnapshotID, at time.Time) error {
+func (d *writer) persistIndexComplete(ctx context.Context, id SnapshotID, at time.Time, ownManifest bool) error {
 	data, err := partref.EncodeIndexComplete(string(d.id), PublicationProtocolIndexFirst, string(id), at)
 	if err != nil {
 		return err
@@ -177,7 +222,9 @@ func (d *writer) persistIndexComplete(ctx context.Context, id SnapshotID, at tim
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamCleanupTimeout)
 		defer cancel()
 		errs.IgnoreError(d.store.Delete(cleanupCtx, markerPath))
-		errs.IgnoreError(d.store.Delete(cleanupCtx, d.layout.manifestPath(d.id, id)))
+		if ownManifest {
+			errs.IgnoreError(d.store.Delete(cleanupCtx, d.layout.manifestPath(d.id, id)))
+		}
 		return fenceErr
 	}
 	return nil

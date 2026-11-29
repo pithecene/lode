@@ -230,21 +230,18 @@ func writeManifestAtTB(t testing.TB, store Store, key string, m *Manifest) {
 		writeManifestAt(tt, store, key, m)
 		return
 	}
-	raw, err := marshalManifestForScale(m)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := marshalManifestForScale(m)
 	if err := store.Put(t.Context(), key, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func marshalManifestForScale(m *Manifest) (string, error) {
+func marshalManifestForScale(m *Manifest) string {
 	return fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.3.0","publication_protocol":"index-first-v1","partition_index":"complete","dataset_id":%q,"snapshot_id":%q,"created_at":"2026-11-28T00:00:00Z","metadata":{},"objects":[],"row_count":0,"codec":"jsonl","compressor":"noop","partitioner":"hive","partition_keys":["source","category","day","run_id"]}`,
-		m.DatasetID, m.SnapshotID), nil
+		m.DatasetID, m.SnapshotID)
 }
 
-func decodeManifestRows(tb testing.TB, ctx context.Context, view *RecordView[D], m *Manifest) int {
+func decodeManifestRows(ctx context.Context, tb testing.TB, view *RecordView[D], m *Manifest) int {
 	tb.Helper()
 	rows := 0
 	for _, obj := range m.Objects {
@@ -262,14 +259,14 @@ func decodeManifestRows(tb testing.TB, ctx context.Context, view *RecordView[D],
 	return rows
 }
 
-func countPartitionEvents(tb testing.TB, ctx context.Context, view *RecordView[D], part PartitionPath) int {
+func countPartitionEvents(ctx context.Context, tb testing.TB, view *RecordView[D], part PartitionPath) int {
 	tb.Helper()
 	total := 0
 	for loaded, err := range view.Manifests(ctx, part, ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
 		if err != nil {
 			tb.Fatal(err)
 		}
-		total += decodeManifestRows(tb, ctx, view, loaded.Manifest)
+		total += decodeManifestRows(ctx, tb, view, loaded.Manifest)
 	}
 	return total
 }
@@ -293,7 +290,7 @@ func TestScaleQualification_SelectiveRetrievalIndependentOfDatasetSize(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if events := countPartitionEvents(t, ctx, view, targetPart); events != 5 {
+			if events := countPartitionEvents(ctx, t, view, targetPart); events != 5 {
 				t.Fatalf("events = %d, want 5", events)
 			}
 			if store.lists.Load() != 1 || store.listPages.Load() != 1 || store.listKeys.Load() != 10 || store.expiredLists.Load() != 0 {
@@ -361,7 +358,7 @@ func BenchmarkSelectiveRetrieval_Scale(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				store.resetMeters()
-				if n := countPartitionEvents(b, b.Context(), view, targetPart); n != 5 {
+				if n := countPartitionEvents(b.Context(), b, view, targetPart); n != 5 {
 					b.Fatalf("events = %d, want 5", n)
 				}
 				b.ReportMetric(float64(store.gets.Load()), "gets/op")

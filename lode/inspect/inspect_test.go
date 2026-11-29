@@ -171,6 +171,34 @@ func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 	})
 }
 
+func TestVerifyDataset_RejectsInvalidManifestObjects(t *testing.T) {
+	t.Parallel()
+	store := lode.NewMemory()
+	ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ds.Write(t.Context(), lode.R(lode.D{"n": 1}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonKey := "datasets/events/snapshots/" + string(snap.ID) + "/manifest.json"
+	if err := store.Delete(t.Context(), canonKey); err != nil {
+		t.Fatal(err)
+	}
+	badManifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.3.0","publication_protocol":"canonical-v1","dataset_id":"events","snapshot_id":%q,"created_at":"2026-11-28T00:00:00Z","metadata":{},"objects":[{"path":"","size_bytes":-1}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"noop"}`, snap.ID)
+	if err := store.Put(t.Context(), canonKey, strings.NewReader(badManifest)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](store), "events")
+	if err != nil {
+		t.Fatalf("VerifyDataset = %v", err)
+	}
+	if rep.Healthy() || len(rep.Issues) == 0 {
+		t.Fatalf("expected invalid-manifest issue on bad object entry, got %+v", rep)
+	}
+}
+
 func downgradeToPreCanonical12(t *testing.T, store lode.Store, ds string, id lode.SnapshotID, part string) {
 	t.Helper()
 	canonKey := "datasets/" + ds + "/segments/" + string(id) + "/manifest.json"
