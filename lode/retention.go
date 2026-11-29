@@ -183,7 +183,7 @@ func (d *dataset) expiryListing(ctx context.Context, sel selection) (expiryListi
 		if err := d.refreshIndexComplete(ctx); err != nil {
 			return expiryListing{}, err
 		}
-		if d.indexComplete {
+		if d.indexComplete.Load() {
 			return d.directExpiryListing(ctx, sel.byTombstone)
 		}
 	}

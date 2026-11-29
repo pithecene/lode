@@ -100,6 +100,14 @@ Auxiliary control paths on every dataset layout (`<dataset dir>` is
   Hive commits persisted duplicate `manifest.json` copies under each touched
   partition's `segments/<snapshot>/manifest.json` after the canonical manifest;
   readers accept both forms.
+- Pre-`1.3.0` writer binaries do not re-read dataset settings once opened and
+  MUST be operationally excluded before migrating an existing dataset in place
+  (or the dataset MUST be migrated into a new namespace). If an unstopped
+  pre-`1.3.0` binary appends a commit lacking `partition_index: "complete"`
+  onto a dataset that already holds `index-complete.json`, modern readers with
+  `RequireComplete: true` MUST return `ErrIndexIncomplete`, `IndexComplete`
+  MUST return `false`, and modern writers MUST reject further appends with
+  `ErrSettingsMismatch`.
 - Each Hive key MUST be a single canonical path segment without `=`.
   Partition values format `time.Time` as `2006-01-02` and strings/scalars via
   URL path escaping so partition segments never contain `/` or `.` / `..`
