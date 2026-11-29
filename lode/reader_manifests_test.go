@@ -377,7 +377,10 @@ func prefetchFixture(t *testing.T, store Store, n int) []SnapshotID {
 	t.Helper()
 	ds := openHive(t, store)
 	ids := make([]SnapshotID, 0, n)
-	for range n {
+	for i := range n {
+		if i > 0 {
+			testutil.AwaitClockPast(t, string(ids[len(ids)-1]))
+		}
 		ids = append(ids, writeEach(t, ds, D{"day": "a"})...)
 	}
 	slices.Sort(ids)
