@@ -18,6 +18,15 @@ import (
 	"github.com/pithecene/lode/lode/maintain"
 )
 
+func mustWriteD(t *testing.T, ds *lode.Records[lode.D], rows ...lode.D) *lode.Snapshot {
+	t.Helper()
+	snap, err := ds.Write(t.Context(), lode.R(rows...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
 func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
 	t.Parallel()
 
@@ -28,25 +37,13 @@ func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s1, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-26", "run_id": "r1", "v": 1}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s2, err := ds.Write(t.Context(), lode.R(
+	s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "v": 1})
+	s2 := mustWriteD(t, ds,
 		lode.D{"day": "2026-11-27", "run_id": "r2", "v": 2},
 		lode.D{"day": "2026-11-27", "run_id": "r3", "v": 3},
-	), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sExpired, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-27", "run_id": "r-gone", "v": 9}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s3, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-28", "run_id": "r4", "v": 4}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	)
+	sExpired := mustWriteD(t, ds, lode.D{"day": "2026-11-27", "run_id": "r-gone", "v": 9})
+	s3 := mustWriteD(t, ds, lode.D{"day": "2026-11-28", "run_id": "r4", "v": 4})
 
 	makePreCanonicalFormat10(t, store, s1.ID, "day=2026-11-26/run_id=r1")
 	makeLegacy12WithoutRefs(t, store, s2.ID, "day=2026-11-27/run_id=r2", "day=2026-11-27/run_id=r3")
@@ -356,13 +353,10 @@ func makePreCanonicalFormat10(t *testing.T, store lode.Store, id lode.SnapshotID
 	}
 }
 
-func makeLegacy12WithoutRefs(t *testing.T, store lode.Store, id lode.SnapshotID, parts ...string) {
+func mutateRawManifest(t *testing.T, store lode.Store, canonKey string, fn func(map[string]any)) {
 	t.Helper()
-	canonKey := "datasets/events/segments/" + string(id) + "/manifest.json"
 	m := decodeRawMap(t, store, canonKey)
-	m["format_version"] = "1.2.0"
-	delete(m, "publication_protocol")
-	delete(m, "partition_index")
+	fn(m)
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -373,6 +367,16 @@ func makeLegacy12WithoutRefs(t *testing.T, store lode.Store, id lode.SnapshotID,
 	if err := store.Put(t.Context(), canonKey, bytes.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeLegacy12WithoutRefs(t *testing.T, store lode.Store, id lode.SnapshotID, parts ...string) {
+	t.Helper()
+	canonKey := "datasets/events/segments/" + string(id) + "/manifest.json"
+	mutateRawManifest(t, store, canonKey, func(m map[string]any) {
+		m["format_version"] = "1.2.0"
+		delete(m, "publication_protocol")
+		delete(m, "partition_index")
+	})
 	for _, p := range parts {
 		errs.IgnoreError(store.Delete(t.Context(), "datasets/events/partitions/"+p+"/segments/"+string(id)+"/reference"))
 	}
@@ -435,19 +439,10 @@ func TestMaintain_BlobCodecTombstoneAndAmbiguousCAS(t *testing.T) {
 			t.Fatal(err)
 		}
 		canon := "datasets/raw/snapshots/" + string(s1.ID) + "/manifest.json"
-		m := decodeRawMap(t, store, canon)
-		m["format_version"] = "1.2.0"
-		delete(m, "publication_protocol")
-		raw, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Delete(t.Context(), canon); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Put(t.Context(), canon, bytes.NewReader(raw)); err != nil {
-			t.Fatal(err)
-		}
+		mutateRawManifest(t, store, canon, func(m map[string]any) {
+			m["format_version"] = "1.2.0"
+			delete(m, "publication_protocol")
+		})
 
 		rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "raw")
 		if err != nil || rep.ActivationSnapshotID == "" {
@@ -466,21 +461,12 @@ func TestMaintain_BlobCodecTombstoneAndAmbiguousCAS(t *testing.T) {
 	t.Run("format 1.0.0 non-jsonl codec requires WithCodecDescription", func(t *testing.T) {
 		store, snap := seedSingleUnpartitionedHead(t)
 		canon := "datasets/events/snapshots/" + string(snap.ID) + "/manifest.json"
-		m := decodeRawMap(t, store, canon)
-		m["format_version"] = "1.0.0"
-		m["codec"] = "parquet"
-		delete(m, "publication_protocol")
-		delete(m, "codec_description")
-		raw, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Delete(t.Context(), canon); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Put(t.Context(), canon, bytes.NewReader(raw)); err != nil {
-			t.Fatal(err)
-		}
+		mutateRawManifest(t, store, canon, func(m map[string]any) {
+			m["format_version"] = "1.0.0"
+			m["codec"] = "parquet"
+			delete(m, "publication_protocol")
+			delete(m, "codec_description")
+		})
 
 		if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events"); !errors.Is(err, lode.ErrSettingsMismatch) {
 			t.Fatalf("MigrateIndexFirst without WithCodecDescription = %v, want ErrSettingsMismatch", err)

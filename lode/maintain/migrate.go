@@ -250,6 +250,53 @@ func isHiveAlreadyComplete(inv *datasetscan.Inventory, head *lode.Manifest, rep 
 		len(rep.SettledSnapshots) == 0
 }
 
+type fencedRepair struct {
+	targetKey string
+	payload   []byte
+	live      func(context.Context) (bool, error)
+}
+
+func applyFencedRepairs[T any](
+	ctx context.Context,
+	store lode.Store,
+	items []T,
+	dryRun bool,
+	prepare func(T) (fencedRepair, error),
+) (int, error) {
+	if dryRun {
+		return len(items), nil
+	}
+	written := 0
+	for _, item := range items {
+		r, err := prepare(item)
+		if err != nil {
+			return written, err
+		}
+		ok, err := r.live(ctx)
+		if err != nil {
+			return written, err
+		}
+		if !ok {
+			continue
+		}
+		if err := putIdempotent(ctx, store, r.targetKey, r.payload); err != nil {
+			return written, err
+		}
+		stillOk, err := r.live(ctx)
+		if err != nil {
+			return written, err
+		}
+		if !stillOk {
+			if err := deleteIgnoreAbsent(ctx, store, r.targetKey); err != nil {
+				return written, err
+			}
+			continue
+		}
+		written++
+	}
+	return written, nil
+}
+
 func promotePreCanonical(
 	ctx context.Context,
 	store lode.Store,
@@ -258,46 +305,19 @@ func promotePreCanonical(
 	rep *MigrationReport,
 ) error {
 	ds := string(inv.DatasetID)
-	for _, pc := range inv.PreCanonical {
-		if dryRun {
-			rep.PromotedManifests++
-			continue
-		}
-		kept, err := promoteSinglePreCanonical(ctx, store, inv.Grammar, ds, pc)
-		if err != nil {
-			return err
-		}
-		if kept {
-			rep.PromotedManifests++
-		}
-	}
-	return nil
-}
-
-func promoteSinglePreCanonical(
-	ctx context.Context,
-	store lode.Store,
-	g datasetlayout.Grammar,
-	ds string,
-	pc datasetscan.PreCanonical,
-) (bool, error) {
-	tombKey := g.TombstonePath(ds, string(pc.ID))
-	expired, err := store.Exists(ctx, tombKey)
-	if err != nil || expired {
-		return false, err
-	}
-	canon := g.ManifestPath(ds, string(pc.ID))
-	if err := putIdempotent(ctx, store, canon, pc.RawBytes); err != nil {
-		return false, err
-	}
-	expiredAfter, err := store.Exists(ctx, tombKey)
-	if err != nil {
-		return false, err
-	}
-	if expiredAfter {
-		return false, deleteIgnoreAbsent(ctx, store, canon)
-	}
-	return true, nil
+	n, err := applyFencedRepairs(ctx, store, inv.PreCanonical, dryRun, func(pc datasetscan.PreCanonical) (fencedRepair, error) {
+		tombKey := inv.Grammar.TombstonePath(ds, string(pc.ID))
+		return fencedRepair{
+			targetKey: inv.Grammar.ManifestPath(ds, string(pc.ID)),
+			payload:   pc.RawBytes,
+			live: func(ctx context.Context) (bool, error) {
+				expired, err := store.Exists(ctx, tombKey)
+				return !expired, err
+			},
+		}, nil
+	})
+	rep.PromotedManifests += n
+	return err
 }
 
 func backfillReferences(
@@ -308,50 +328,20 @@ func backfillReferences(
 	rep *MigrationReport,
 ) error {
 	ds := string(inv.DatasetID)
-	for _, mr := range inv.MissingRefs {
-		if dryRun {
-			rep.BackfilledReferences++
-			continue
-		}
-		kept, err := backfillSingleReference(ctx, store, inv.Grammar, ds, mr)
+	n, err := applyFencedRepairs(ctx, store, inv.MissingRefs, dryRun, func(mr datasetscan.MissingRef) (fencedRepair, error) {
+		refBytes, err := partref.EncodeReference(ds, string(mr.SnapshotID), mr.Partition)
 		if err != nil {
-			return err
+			return fencedRepair{}, err
 		}
-		if kept {
-			rep.BackfilledReferences++
-		}
-	}
-	return nil
-}
-
-func backfillSingleReference(
-	ctx context.Context,
-	store lode.Store,
-	g datasetlayout.Grammar,
-	ds string,
-	mr datasetscan.MissingRef,
-) (bool, error) {
-	canonKey := g.ManifestPath(ds, string(mr.SnapshotID))
-	live, err := store.Exists(ctx, canonKey)
-	if err != nil || !live {
-		return false, err
-	}
-	refBytes, err := partref.EncodeReference(ds, string(mr.SnapshotID), mr.Partition)
-	if err != nil {
-		return false, err
-	}
-	refKey := g.ReferencePathInPartition(ds, string(mr.SnapshotID), mr.Partition)
-	if err := putIdempotent(ctx, store, refKey, refBytes); err != nil {
-		return false, err
-	}
-	stillLive, err := store.Exists(ctx, canonKey)
-	if err != nil {
-		return false, err
-	}
-	if !stillLive {
-		return false, deleteIgnoreAbsent(ctx, store, refKey)
-	}
-	return true, nil
+		canonKey := inv.Grammar.ManifestPath(ds, string(mr.SnapshotID))
+		return fencedRepair{
+			targetKey: inv.Grammar.ReferencePathInPartition(ds, string(mr.SnapshotID), mr.Partition),
+			payload:   refBytes,
+			live:      func(ctx context.Context) (bool, error) { return store.Exists(ctx, canonKey) },
+		}, nil
+	})
+	rep.BackfilledReferences += n
+	return err
 }
 
 func resolveHiveKeys(inv *datasetscan.Inventory) ([]string, error) {
@@ -538,25 +528,36 @@ func walkActivationAncestry(
 	return false, false, casErr
 }
 
+func probeCanonicalOrStaged(
+	ctx context.Context,
+	store lode.Store,
+	inv *datasetscan.Inventory,
+	id lode.SnapshotID,
+) (*lode.Manifest, *datasetscan.StagedPending, error) {
+	canonKey := inv.Grammar.ManifestPath(string(inv.DatasetID), string(id))
+	raw, err := datasetscan.ReadBytes(ctx, store, canonKey)
+	if err == nil {
+		m, dErr := datasetscan.DecodeManifestBytes(raw, inv.DatasetID, id)
+		return m, nil, dErr
+	}
+	if !errors.Is(err, lode.ErrNotFound) {
+		return nil, nil, err
+	}
+	staged, sErr := datasetscan.ProbeStaged(ctx, store, inv.DatasetID, id, inv.Flat)
+	if sErr != nil {
+		return nil, nil, sErr
+	}
+	return staged.Manifest, staged, nil
+}
+
 func loadManifestOrStaged(
 	ctx context.Context,
 	store lode.Store,
 	inv *datasetscan.Inventory,
 	id lode.SnapshotID,
 ) (*lode.Manifest, error) {
-	canonKey := inv.Grammar.ManifestPath(string(inv.DatasetID), string(id))
-	raw, err := datasetscan.ReadBytes(ctx, store, canonKey)
-	if err == nil {
-		return datasetscan.DecodeManifestBytes(raw, inv.DatasetID, id)
-	}
-	if !errors.Is(err, lode.ErrNotFound) {
-		return nil, err
-	}
-	staged, sErr := datasetscan.ProbeStaged(ctx, store, inv.DatasetID, id, inv.Flat)
-	if sErr != nil {
-		return nil, sErr
-	}
-	return staged.Manifest, nil
+	m, _, err := probeCanonicalOrStaged(ctx, store, inv, id)
+	return m, err
 }
 
 func finishActivationCommit(
@@ -620,25 +621,17 @@ func loadOrCompleteConcurrentCommit(
 	inv *datasetscan.Inventory,
 	id lode.SnapshotID,
 ) (*lode.Manifest, error) {
-	canonKey := inv.Grammar.ManifestPath(string(inv.DatasetID), string(id))
-	raw, err := datasetscan.ReadBytes(ctx, store, canonKey)
-	if err == nil {
-		return datasetscan.DecodeManifestBytes(raw, inv.DatasetID, id)
-	}
-	if !errors.Is(err, lode.ErrNotFound) {
-		return nil, err
-	}
-	staged, sErr := datasetscan.ProbeStaged(ctx, store, inv.DatasetID, id, inv.Flat)
-	if errors.Is(sErr, lode.ErrNotFound) {
+	m, staged, err := probeCanonicalOrStaged(ctx, store, inv, id)
+	if errors.Is(err, lode.ErrNotFound) {
 		return nil, fmt.Errorf("lode: concurrent commit %s has neither canonical nor staged manifest: %w", id, lode.ErrHeadUncommitted)
 	}
-	if sErr != nil {
-		return nil, sErr
+	if err != nil || staged == nil {
+		return m, err
 	}
-	if err := completeStagedCommit(ctx, store, inv.Grammar, inv.DatasetID, staged); err != nil {
-		return nil, err
+	if cErr := completeStagedCommit(ctx, store, inv.Grammar, inv.DatasetID, staged); cErr != nil {
+		return nil, cErr
 	}
-	return staged.Manifest, nil
+	return m, nil
 }
 
 func activationProtocol(partitioned bool) string {
