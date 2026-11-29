@@ -589,6 +589,43 @@ func TestIndexFirst_DekkerOrphanSweepAndSubMinuteWriterRace(t *testing.T) {
 	})
 }
 
+func appendSyntheticLegacyHiveCommit(
+	t *testing.T,
+	mem Store,
+	prevID SnapshotID,
+	offset time.Duration,
+	day string,
+	n int,
+	formatVer string,
+	canonical bool,
+) SnapshotID {
+	t.Helper()
+	ctx := t.Context()
+	id := idAt(time.Now().Add(offset))
+	dataKey := fmt.Sprintf("datasets/events/partitions/day=%s/segments/%s/data/data", day, id)
+	payload := fmt.Sprintf(`{"day":%q,"n":%d}`+"\n", day, n)
+	if err := mem.Put(ctx, dataKey, strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	keysField := ""
+	if formatVer != "1.0.0" {
+		keysField = `,"partition_keys":["day"]`
+	}
+	manifestJSON := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":%q,"dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":%d}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive"%s}`,
+		formatVer, id, prevID, dataKey, len(payload), keysField)
+	manifestKey := "datasets/events/segments/" + string(id) + "/manifest.json"
+	if !canonical {
+		manifestKey = fmt.Sprintf("datasets/events/partitions/day=%s/segments/%s/manifest.json", day, id)
+	}
+	if err := mem.Put(ctx, manifestKey, strings.NewReader(manifestJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(prevID), string(id)); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func TestIndexFirst_LegacyRegressionFailsClosed(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -606,19 +643,7 @@ func TestIndexFirst_LegacyRegressionFailsClosed(t *testing.T) {
 
 	// Simulate an unstopped legacy v0.18.7 writer appending a format 1.2.0
 	// snapshot without partition references or partition_index="complete".
-	legacyID := idAt(time.Now().Add(time.Second))
-	legacyData := "datasets/events/partitions/day=d2/segments/" + string(legacyID) + "/data/data"
-	if err := mem.Put(ctx, legacyData, strings.NewReader(`{"day":"d2","n":2}`+"\n")); err != nil {
-		t.Fatal(err)
-	}
-	legacyManifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.2.0","dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":19}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive","partition_keys":["day"]}`,
-		legacyID, first.ID, legacyData)
-	if err := mem.Put(ctx, "datasets/events/segments/"+string(legacyID)+"/manifest.json", strings.NewReader(legacyManifest)); err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(first.ID), string(legacyID)); err != nil {
-		t.Fatal(err)
-	}
+	legacyID := appendSyntheticLegacyHiveCommit(t, mem, first.ID, time.Second, "d2", 2, "1.2.0", true)
 
 	var openViewErr error
 	for _, mErr := range openView.Manifests(ctx, partitionPath(t, "day=d2"), ManifestListOptions{RequireComplete: true}) {
@@ -657,19 +682,7 @@ func TestIndexFirst_LegacyRegressionFailsClosed(t *testing.T) {
 	// Simulate a rogue format 1.0.0 pre-canonical snapshot (partition manifest
 	// only) and verify Snapshot(id) falls back instead of failing open via
 	// HasCanonicalAll.
-	rogue10ID := idAt(time.Now().Add(2 * time.Second))
-	rogue10Data := "datasets/events/partitions/day=d4/segments/" + string(rogue10ID) + "/data/data"
-	if err := mem.Put(ctx, rogue10Data, strings.NewReader(`{"day":"d4","n":4}`+"\n")); err != nil {
-		t.Fatal(err)
-	}
-	rogue10Manifest := fmt.Sprintf(`{"schema_name":"lode-manifest","format_version":"1.0.0","dataset_id":"events","snapshot_id":%q,"parent_snapshot_id":%q,"created_at":"2026-11-29T00:00:00Z","metadata":{},"objects":[{"path":%q,"size_bytes":19}],"row_count":1,"codec":"jsonl","compressor":"noop","partitioner":"hive"}`,
-		rogue10ID, legacyID, rogue10Data)
-	if err := mem.Put(ctx, "datasets/events/partitions/day=d4/segments/"+string(rogue10ID)+"/manifest.json", strings.NewReader(rogue10Manifest)); err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.CompareAndSwap(ctx, "datasets/events/latest", string(legacyID), string(rogue10ID)); err != nil {
-		t.Fatal(err)
-	}
+	rogue10ID := appendSyntheticLegacyHiveCommit(t, mem, legacyID, 2*time.Second, "d4", 4, "1.0.0", false)
 	loadedRogue, sErr := openView.Snapshot(ctx, rogue10ID)
 	if sErr != nil || loadedRogue.ID != rogue10ID {
 		t.Fatalf("Snapshot(rogue pre-canonical 1.0.0) = %v, %v; want %s", loadedRogue, sErr, rogue10ID)
