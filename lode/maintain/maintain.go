@@ -41,9 +41,10 @@ type Option interface {
 }
 
 type config struct {
-	flat   bool
-	dryRun bool
-	retry  retry.Config
+	flat      bool
+	dryRun    bool
+	codecDesc *string
+	retry     retry.Config
 }
 
 type optionFunc func(*config) error
@@ -62,6 +63,16 @@ func WithFlatPaths() Option {
 func WithDryRun() Option {
 	return optionFunc(func(cfg *config) error {
 		cfg.dryRun = true
+		return nil
+	})
+}
+
+// WithCodecDescription supplies the explicit codec_description to record when
+// migrating a legacy format 1.0.0 dataset whose manifests omitted codec
+// descriptions (for example, a Parquet schema).
+func WithCodecDescription(desc string) Option {
+	return optionFunc(func(cfg *config) error {
+		cfg.codecDesc = &desc
 		return nil
 	})
 }

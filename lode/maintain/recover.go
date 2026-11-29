@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetscan"
+	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/partref"
+	"github.com/pithecene/lode/internal/storepath"
 	"github.com/pithecene/lode/lode"
 )
 
@@ -103,13 +105,12 @@ func recoverAbandoned(
 	cfg config,
 ) (*RecoveryReport, error) {
 	abandoned := inv.HeadID
+	if !storepath.Segment(string(abandoned)) || !history.IsGeneratedID(abandoned) {
+		return nil, fmt.Errorf("lode: dataset %s latest pointer %q is not a valid snapshot ID: %w", inv.DatasetID, abandoned, lode.ErrManifestInvalid)
+	}
 	if !cfg.dryRun {
-		abortBytes, err := partref.EncodeAbortedCommit(string(inv.DatasetID), string(abandoned), time.Now().UTC())
-		if err != nil {
-			return nil, err
-		}
 		abortKey := inv.Grammar.AbortedPath(string(inv.DatasetID), string(abandoned))
-		if err := putIdempotent(ctx, store, abortKey, abortBytes); err != nil {
+		if err := putAbortFence(ctx, store, abortKey, inv.DatasetID, abandoned); err != nil {
 			return nil, err
 		}
 		canonPresent, err := store.Exists(ctx, inv.Grammar.ManifestPath(string(inv.DatasetID), string(abandoned)))
@@ -137,6 +138,28 @@ func recoverAbandoned(
 		HeadID:         target,
 		DryRun:         cfg.dryRun,
 	}, nil
+}
+
+func putAbortFence(ctx context.Context, store lode.Store, abortKey string, ds lode.DatasetID, id lode.SnapshotID) error {
+	abortBytes, err := partref.EncodeAbortedCommit(string(ds), string(id), time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	putErr := store.Put(ctx, abortKey, bytes.NewReader(abortBytes))
+	if putErr == nil {
+		return nil
+	}
+	if !errors.Is(putErr, lode.ErrPathExists) {
+		return putErr
+	}
+	existing, rErr := datasetscan.ReadBytes(ctx, store, abortKey)
+	if rErr != nil {
+		return rErr
+	}
+	if _, vErr := partref.DecodeAbortedCommit(existing, string(ds), string(id)); vErr != nil {
+		return fmt.Errorf("lode: abort fence %s already exists with invalid content (%v): %w", abortKey, vErr, lode.ErrPathExists)
+	}
+	return nil
 }
 
 func newestLiveSnapshot(inv *datasetscan.Inventory) (lode.SnapshotID, bool) {

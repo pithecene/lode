@@ -20,54 +20,88 @@ import (
 
 func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
 	store := lode.NewMemory()
 	layout := lode.Hive("day", "run_id")
-	ds, err := lode.Open(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
+	ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	s1, err := ds.Write(ctx, lode.R(lode.D{"day": "2026-11-26", "run_id": "r1", "v": 1}), nil)
+	s1, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-26", "run_id": "r1", "v": 1}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := ds.Write(ctx, lode.R(
+	s2, err := ds.Write(t.Context(), lode.R(
 		lode.D{"day": "2026-11-27", "run_id": "r2", "v": 2},
 		lode.D{"day": "2026-11-27", "run_id": "r3", "v": 3},
 	), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sExpired, err := ds.Write(ctx, lode.R(lode.D{"day": "2026-11-27", "run_id": "r-gone", "v": 9}), nil)
+	sExpired, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-27", "run_id": "r-gone", "v": 9}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3, err := ds.Write(ctx, lode.R(lode.D{"day": "2026-11-28", "run_id": "r4", "v": 4}), nil)
+	s3, err := ds.Write(t.Context(), lode.R(lode.D{"day": "2026-11-28", "run_id": "r4", "v": 4}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate:
-	// - s1 as a pre-canonical 1.0.0 Hive snapshot (partition manifest.json only)
-	// - s2 as a 1.2.0 canonical-only Hive snapshot (missing partition references)
-	// - sExpired as an interrupted tombstone expiry (tombstone + leftover data)
-	// - s3 as a 1.2.0 Hive head snapshot (partition manifest.json copy, no reference, no index-complete.json)
 	makePreCanonicalFormat10(t, store, s1.ID, "day=2026-11-26/run_id=r1")
 	makeLegacy12WithoutRefs(t, store, s2.ID, "day=2026-11-27/run_id=r2", "day=2026-11-27/run_id=r3")
 	makeInterruptedExpiry(t, store, ds, sExpired)
 	makeLegacy12WithPartCopy(t, store, s3.ID, "day=2026-11-28/run_id=r4")
-	if err := store.Delete(ctx, "datasets/events/index-complete.json"); err != nil {
+	if err := store.Delete(t.Context(), "datasets/events/index-complete.json"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify unmigrated state via ReadRoot (RequireComplete fails with ErrIndexIncomplete).
-	preView, err := lode.OpenReadOnly(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
+	assertPreMigrationIncomplete(t, store, layout)
+
+	dryRep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events", maintain.WithDryRun())
+	if err != nil {
+		t.Fatalf("MigrateIndexFirst(DryRun) = %v", err)
+	}
+	if !dryRep.DryRun || dryRep.PromotedManifests != 1 || dryRep.BackfilledReferences != 4 || !slices.Equal(dryRep.SettledSnapshots, []lode.SnapshotID{sExpired.ID}) {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+	if ok, _ := store.Exists(t.Context(), "datasets/events/index-complete.json"); ok {
+		t.Fatal("DryRun created index-complete.json")
+	}
+
+	liveRep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events")
+	if err != nil {
+		t.Fatalf("MigrateIndexFirst = %v", err)
+	}
+	if liveRep.AlreadyMigrated || liveRep.ActivationSnapshotID == "" || liveRep.PromotedManifests != 1 || liveRep.BackfilledReferences != 4 {
+		t.Fatalf("unexpected live migration report: %+v", liveRep)
+	}
+
+	audit, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](store), "events")
+	if err != nil || !audit.Healthy() || !audit.IndexComplete || !audit.IndexMarkerPresent {
+		t.Fatalf("post-migration VerifyDataset = %+v, %v", audit, err)
+	}
+
+	assertPostMigrationComplete(t, store, layout, map[string]lode.SnapshotID{
+		"day=2026-11-26/run_id=r1": s1.ID,
+		"day=2026-11-27/run_id=r2": s2.ID,
+		"day=2026-11-27/run_id=r3": s2.ID,
+		"day=2026-11-28/run_id=r4": s3.ID,
+	})
+
+	again, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events")
+	if err != nil || !again.AlreadyMigrated || again.ActivationSnapshotID != "" {
+		t.Fatalf("second MigrateIndexFirst = %+v, %v; want AlreadyMigrated=true", again, err)
+	}
+}
+
+func assertPreMigrationIncomplete(t *testing.T, store lode.Store, layout lode.Layout) {
+	t.Helper()
+	preView, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, iErr := preView.IndexComplete(ctx); iErr != nil || ok {
+	if ok, iErr := preView.IndexComplete(t.Context()); iErr != nil || ok {
 		t.Fatalf("pre-migration view IndexComplete(ctx) = %t, %v; want false, nil", ok, iErr)
 	}
 	r2Part, err := lode.ParsePartitionPath("day=2026-11-27/run_id=r2")
@@ -75,7 +109,7 @@ func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reqErr error
-	for _, mErr := range preView.Manifests(ctx, r2Part, lode.ManifestListOptions{RequireComplete: true}) {
+	for _, mErr := range preView.Manifests(t.Context(), r2Part, lode.ManifestListOptions{RequireComplete: true}) {
 		if mErr != nil {
 			reqErr = mErr
 			break
@@ -84,71 +118,32 @@ func TestMigrateIndexFirst_MixedLegacyHiveDatasetAndEquivalence(t *testing.T) {
 	if !errors.Is(reqErr, lode.ErrIndexIncomplete) {
 		t.Fatalf("pre-migration Manifests(RequireComplete) = %v, want ErrIndexIncomplete", reqErr)
 	}
+}
 
-	// 1. Dry-run preview mutates nothing.
-	dryRep, err := maintain.MigrateIndexFirst(ctx, lode.Use(store), "events", maintain.WithDryRun())
-	if err != nil {
-		t.Fatalf("MigrateIndexFirst(DryRun) = %v", err)
-	}
-	if !dryRep.DryRun || dryRep.PromotedManifests != 1 || dryRep.BackfilledReferences != 4 || !slices.Equal(dryRep.SettledSnapshots, []lode.SnapshotID{sExpired.ID}) {
-		t.Fatalf("unexpected dry-run report: %+v", dryRep)
-	}
-	if ok, _ := store.Exists(ctx, "datasets/events/index-complete.json"); ok {
-		t.Fatal("DryRun created index-complete.json")
-	}
-
-	// 2. Live migration upgrades dataset to complete index-first-v1.
-	liveRep, err := maintain.MigrateIndexFirst(ctx, lode.Use(store), "events")
-	if err != nil {
-		t.Fatalf("MigrateIndexFirst = %v", err)
-	}
-	if liveRep.AlreadyMigrated || liveRep.ActivationSnapshotID == "" || liveRep.PromotedManifests != 1 || liveRep.BackfilledReferences != 4 {
-		t.Fatalf("unexpected live migration report: %+v", liveRep)
-	}
-
-	// 3. Verify DatasetReport is 100% healthy and index-complete.
-	audit, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events")
-	if err != nil || !audit.Healthy() || !audit.IndexComplete || !audit.IndexMarkerPresent {
-		t.Fatalf("post-migration VerifyDataset = %+v, %v", audit, err)
-	}
-
-	// 4. Verify selective retrieval with RequireComplete now succeeds for every historical snapshot!
-	postView, err := lode.OpenReadOnly(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
+func assertPostMigrationComplete(t *testing.T, store lode.Store, layout lode.Layout, wantByPart map[string]lode.SnapshotID) {
+	t.Helper()
+	postView, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, iErr := postView.IndexComplete(ctx); iErr != nil || !ok {
+	if ok, iErr := postView.IndexComplete(t.Context()); iErr != nil || !ok {
 		t.Fatalf("post-migration view IndexComplete(ctx) = %t, %v; want true, nil", ok, iErr)
 	}
-	for _, tc := range []struct {
-		part string
-		want lode.SnapshotID
-	}{
-		{"day=2026-11-26/run_id=r1", s1.ID},
-		{"day=2026-11-27/run_id=r2", s2.ID},
-		{"day=2026-11-27/run_id=r3", s2.ID},
-		{"day=2026-11-28/run_id=r4", s3.ID},
-	} {
-		pp, pErr := lode.ParsePartitionPath(tc.part)
+	for part, want := range wantByPart {
+		pp, pErr := lode.ParsePartitionPath(part)
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
 		var got []lode.SnapshotID
-		for loaded, mErr := range postView.Manifests(ctx, pp, lode.ManifestListOptions{RequireComplete: true}) {
+		for loaded, mErr := range postView.Manifests(t.Context(), pp, lode.ManifestListOptions{RequireComplete: true}) {
 			if mErr != nil {
-				t.Fatalf("Manifests(%s) = %v", tc.part, mErr)
+				t.Fatalf("Manifests(%s) = %v", part, mErr)
 			}
 			got = append(got, loaded.Ref.ID)
 		}
-		if !slices.Equal(got, []lode.SnapshotID{tc.want}) {
-			t.Fatalf("Manifests(%s) = %v, want [%s]", tc.part, got, tc.want)
+		if !slices.Equal(got, []lode.SnapshotID{want}) {
+			t.Fatalf("Manifests(%s) = %v, want [%s]", part, got, want)
 		}
-	}
-
-	// 5. Idempotent re-run reports AlreadyMigrated.
-	again, err := maintain.MigrateIndexFirst(ctx, lode.Use(store), "events")
-	if err != nil || !again.AlreadyMigrated || again.ActivationSnapshotID != "" {
-		t.Fatalf("second MigrateIndexFirst = %+v, %v; want AlreadyMigrated=true", again, err)
 	}
 }
 
@@ -187,26 +182,25 @@ func seedOnlineMigrationBase(t *testing.T) (lode.RangeStore, lode.ComponentOptio
 
 func TestMigrateIndexFirst_OnlineConcurrencyAndFencing(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
 	t.Run("concurrent 1.3.0 writer during activation succeeds with retry", func(t *testing.T) {
 		base, layoutOpt := seedOnlineMigrationBase(t)
 		hooked := &casHookStore{Store: base}
 		var concurrentSnap *lode.Snapshot
 		hooked.beforeCAS = func() {
-			w2, wErr := lode.Open(lode.Use(base)).Records(ctx, "events", lode.JSONL[lode.D](), layoutOpt)
+			w2, wErr := lode.Open(lode.Use(base)).Records(t.Context(), "events", lode.JSONL[lode.D](), layoutOpt)
 			if wErr != nil {
 				t.Error(wErr)
 				return
 			}
-			concurrentSnap, wErr = w2.Write(ctx, lode.R(lode.D{"day": "d2"}), nil)
+			concurrentSnap, wErr = w2.Write(t.Context(), lode.R(lode.D{"day": "d2"}), nil)
 			if wErr != nil {
 				t.Error(wErr)
 			}
 		}
 
 		rep, err := maintain.MigrateIndexFirst(
-			ctx,
+			t.Context(),
 			lode.Use[lode.Store](hooked),
 			"events",
 			maintain.WithRetry(2),
@@ -226,12 +220,12 @@ func TestMigrateIndexFirst_OnlineConcurrencyAndFencing(t *testing.T) {
 		base, layoutOpt := seedOnlineMigrationBase(t)
 		hooked := &casHookStore{Store: base}
 		hooked.beforeCAS = func() {
-			w2, wErr := lode.Open(lode.Use(base)).Records(ctx, "events", lode.JSONL[lode.D](), layoutOpt)
+			w2, wErr := lode.Open(lode.Use(base)).Records(t.Context(), "events", lode.JSONL[lode.D](), layoutOpt)
 			if wErr != nil {
 				t.Error(wErr)
 				return
 			}
-			s2, wErr := w2.Write(ctx, lode.R(lode.D{"day": "d2"}), nil)
+			s2, wErr := w2.Write(t.Context(), lode.R(lode.D{"day": "d2"}), nil)
 			if wErr != nil {
 				t.Error(wErr)
 				return
@@ -240,7 +234,7 @@ func TestMigrateIndexFirst_OnlineConcurrencyAndFencing(t *testing.T) {
 			makeLegacy12WithoutRefs(t, base, s2.ID, "day=d2")
 		}
 
-		_, err := maintain.MigrateIndexFirst(ctx, lode.Use[lode.Store](hooked), "events", maintain.WithRetry(2), maintain.WithRetryBaseDelay(time.Millisecond))
+		_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](hooked), "events", maintain.WithRetry(2), maintain.WithRetryBaseDelay(time.Millisecond))
 		if !errors.Is(err, lode.ErrSettingsMismatch) {
 			t.Fatalf("MigrateIndexFirst with concurrent 1.2.0 commit = %v, want ErrSettingsMismatch", err)
 		}
@@ -263,11 +257,10 @@ func seedSingleUnpartitionedHead(t *testing.T) (lode.RangeStore, *lode.Snapshot)
 
 func TestRecoverHead_AllRecoveryActions(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
 	t.Run("committed head returns RecoveryNone", func(t *testing.T) {
 		store, snap := seedSingleUnpartitionedHead(t)
-		rep, err := maintain.RecoverHead(ctx, lode.Use(store), "events")
+		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events")
 		if err != nil || rep.Action != maintain.RecoveryNone || rep.HeadID != snap.ID {
 			t.Fatalf("RecoverHead(committed) = %+v, %v", rep, err)
 		}
@@ -277,23 +270,23 @@ func TestRecoverHead_AllRecoveryActions(t *testing.T) {
 		store := lode.NewMemory()
 		faulty := testutil.NewFaultStore(store)
 		faulty.SetPutError(errors.New("manifest lost"), "/manifest.json")
-		ds, err := lode.Open(lode.Use(faulty)).Records(ctx, "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
+		ds, err := lode.Open(lode.Use(faulty)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ds.Write(ctx, lode.R(lode.D{"day": "d1", "n": 42}), nil); err == nil {
+		if _, err := ds.Write(t.Context(), lode.R(lode.D{"day": "d1", "n": 42}), nil); err == nil {
 			t.Fatal("expected pending commit error")
 		}
 
-		rep, err := maintain.RecoverHead(ctx, lode.Use(store), "events")
+		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events")
 		if err != nil || rep.Action != maintain.RecoveryCompletedStaged || rep.HeadID == "" {
 			t.Fatalf("RecoverHead(staged) = %+v, %v", rep, err)
 		}
-		view, err := lode.OpenReadOnly(lode.Use(store)).Records(ctx, "events", lode.JSONL[lode.D]())
+		view, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D]())
 		if err != nil {
 			t.Fatalf("OpenReadOnly after RecoverHead = %v", err)
 		}
-		rows, err := view.Read(ctx, rep.HeadID)
+		rows, err := view.Read(t.Context(), rep.HeadID)
 		if err != nil || len(rows) != 1 || rows[0]["day"] != "d1" {
 			t.Fatalf("Read(recovered) = %v, %v", rows, err)
 		}
@@ -301,19 +294,19 @@ func TestRecoverHead_AllRecoveryActions(t *testing.T) {
 
 	t.Run("pointerless dataset creates latest pointer", func(t *testing.T) {
 		store := lode.NewMemory()
-		ds, err := lode.Open(lode.Use(store), lode.WithFlatPaths()).Blobs(ctx, "events")
+		ds, err := lode.Open(lode.Use(store), lode.WithFlatPaths()).Blobs(t.Context(), "events")
 		if err != nil {
 			t.Fatal(err)
 		}
-		snap, err := ds.Write(ctx, []byte("payload"), nil)
+		snap, err := ds.Write(t.Context(), []byte("payload"), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Delete(ctx, "events/latest"); err != nil {
+		if err := store.Delete(t.Context(), "events/latest"); err != nil {
 			t.Fatal(err)
 		}
 
-		rep, err := maintain.RecoverHead(ctx, lode.Use(store), "events", maintain.WithFlatPaths())
+		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events", maintain.WithFlatPaths())
 		if err != nil || rep.Action != maintain.RecoveryCreatedPointer || rep.HeadID != snap.ID {
 			t.Fatalf("RecoverHead(pointerless) = %+v, %v", rep, err)
 		}
@@ -322,15 +315,15 @@ func TestRecoverHead_AllRecoveryActions(t *testing.T) {
 	t.Run("abandoned unrecoverable head fences commit and rewinds to committed parent", func(t *testing.T) {
 		store, good := seedSingleUnpartitionedHead(t)
 		abandoned := lode.SnapshotID(history.NewID())
-		if err := store.CompareAndSwap(ctx, "datasets/events/latest", string(good.ID), string(abandoned)); err != nil {
+		if err := store.CompareAndSwap(t.Context(), "datasets/events/latest", string(good.ID), string(abandoned)); err != nil {
 			t.Fatal(err)
 		}
 
-		rep, err := maintain.RecoverHead(ctx, lode.Use(store), "events")
+		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events")
 		if err != nil || rep.Action != maintain.RecoveryRewoundAbandoned || rep.PreviousHeadID != abandoned || rep.HeadID != good.ID {
 			t.Fatalf("RecoverHead(abandoned) = %+v, %v", rep, err)
 		}
-		if ok, _ := store.Exists(ctx, "datasets/events/aborted/"+string(abandoned)+".json"); !ok {
+		if ok, _ := store.Exists(t.Context(), "datasets/events/aborted/"+string(abandoned)+".json"); !ok {
 			t.Fatal("expected aborted fence marker written")
 		}
 	})
@@ -426,4 +419,172 @@ func decodeRawMap(t *testing.T, store lode.Store, key string) map[string]any {
 		t.Fatal(err)
 	}
 	return m
+}
+
+func TestMaintain_BlobCodecTombstoneAndAmbiguousCAS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("migrating legacy blob dataset preserves readable single-object head", func(t *testing.T) {
+		store := lode.NewMemory()
+		blobs, err := lode.Open(lode.Use(store), lode.WithChecksum(lode.SHA256())).Blobs(t.Context(), "raw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, err := blobs.Write(t.Context(), []byte("blob-payload"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canon := "datasets/raw/snapshots/" + string(s1.ID) + "/manifest.json"
+		m := decodeRawMap(t, store, canon)
+		m["format_version"] = "1.2.0"
+		delete(m, "publication_protocol")
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Delete(t.Context(), canon); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(t.Context(), canon, bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "raw")
+		if err != nil || rep.ActivationSnapshotID == "" {
+			t.Fatalf("MigrateIndexFirst(blob) = %+v, %v", rep, err)
+		}
+		view, err := lode.OpenReadOnly(lode.Use(store)).Blobs(t.Context(), "raw")
+		if err != nil {
+			t.Fatalf("OpenReadOnly(Blobs) = %v", err)
+		}
+		got, err := view.Read(t.Context(), rep.ActivationSnapshotID)
+		if err != nil || !bytes.Equal(got, []byte("blob-payload")) {
+			t.Fatalf("Read(activation blob) = %q, %v; want blob-payload", got, err)
+		}
+	})
+
+	t.Run("format 1.0.0 non-jsonl codec requires WithCodecDescription", func(t *testing.T) {
+		store, snap := seedSingleUnpartitionedHead(t)
+		canon := "datasets/events/snapshots/" + string(snap.ID) + "/manifest.json"
+		m := decodeRawMap(t, store, canon)
+		m["format_version"] = "1.0.0"
+		m["codec"] = "parquet"
+		delete(m, "publication_protocol")
+		delete(m, "codec_description")
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Delete(t.Context(), canon); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(t.Context(), canon, bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events"); !errors.Is(err, lode.ErrSettingsMismatch) {
+			t.Fatalf("MigrateIndexFirst without WithCodecDescription = %v, want ErrSettingsMismatch", err)
+		}
+		rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events", maintain.WithCodecDescription(`{"fields":["n"]}`))
+		if err != nil || rep.ActivationSnapshotID == "" {
+			t.Fatalf("MigrateIndexFirst with WithCodecDescription = %+v, %v", rep, err)
+		}
+		act := decodeRawMap(t, store, "datasets/events/snapshots/"+string(rep.ActivationSnapshotID)+"/manifest.json")
+		if act["codec_description"] != `{"fields":["n"]}` {
+			t.Fatalf("activation codec_description = %v", act["codec_description"])
+		}
+	})
+
+	t.Run("contradicted legacy partition copy halts migration without deleting data", func(t *testing.T) {
+		store := lode.NewMemory()
+		ds, err := lode.Open(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(lode.Hive("day")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, err := ds.Write(t.Context(), lode.R(lode.D{"day": "d1", "n": 1}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := ds.Write(t.Context(), lode.R(lode.D{"day": "d2", "n": 2}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		makePreCanonicalFormat10(t, store, s1.ID, "day=d1")
+		makeLegacy12WithoutRefs(t, store, s2.ID, "day=d2")
+		if err := store.Delete(t.Context(), "datasets/events/index-complete.json"); err != nil {
+			t.Fatal(err)
+		}
+		// Write a contradicted tombstone for s1 (mismatched manifest_created_at).
+		badTomb := `{"snapshot_id":"` + string(s1.ID) + `","requested_at":"2026-11-28T00:00:00Z","manifest_created_at":"1999-01-01T00:00:00Z","objects":[]}`
+		if err := store.Put(t.Context(), "datasets/events/expired/"+string(s1.ID), strings.NewReader(badTomb)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events"); !errors.Is(err, lode.ErrManifestInvalid) {
+			t.Fatalf("MigrateIndexFirst with contradicted tombstone = %v, want ErrManifestInvalid", err)
+		}
+		if ok, _ := store.Exists(t.Context(), s1.Objects[0].Path); !ok {
+			t.Fatal("contradicted tombstone deleted snapshot data")
+		}
+	})
+}
+
+type appliedErrorCASStore struct {
+	lode.Store
+	appliedErr error
+}
+
+func (s *appliedErrorCASStore) CompareAndSwap(ctx context.Context, p, expected, replacement string) error {
+	if err := s.Store.CompareAndSwap(ctx, p, expected, replacement); err != nil {
+		return err
+	}
+	return s.appliedErr
+}
+
+func TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("malformed latest pointer is rejected before writing outside dataset", func(t *testing.T) {
+		store, good := seedSingleUnpartitionedHead(t)
+		if err := store.CompareAndSwap(t.Context(), "datasets/events/latest", string(good.ID), "../../other/aborted/123"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events"); !errors.Is(err, lode.ErrManifestInvalid) {
+			t.Fatalf("RecoverHead(malformed) = %v, want ErrManifestInvalid", err)
+		}
+		keys, err := store.List(t.Context(), "datasets/other/")
+		if err != nil || len(keys) != 0 {
+			t.Fatalf("unexpected cross-dataset writes: %v, %v", keys, err)
+		}
+	})
+
+	t.Run("retrying RecoverHead reuses valid existing abort fence", func(t *testing.T) {
+		store, good := seedSingleUnpartitionedHead(t)
+		abandoned := lode.SnapshotID(history.NewID())
+		if err := store.CompareAndSwap(t.Context(), "datasets/events/latest", string(good.ID), string(abandoned)); err != nil {
+			t.Fatal(err)
+		}
+		faulty := testutil.NewFaultStore(store)
+		faulty.SetCASError(errors.New("injected CAS failure"), "datasets/events/latest")
+		if _, err := maintain.RecoverHead(t.Context(), lode.Use[lode.Store](faulty), "events"); err == nil {
+			t.Fatal("expected first RecoverHead failure on CAS")
+		}
+		time.Sleep(2 * time.Millisecond)
+		rep, err := maintain.RecoverHead(t.Context(), lode.Use(store), "events")
+		if err != nil || rep.Action != maintain.RecoveryRewoundAbandoned || rep.HeadID != good.ID {
+			t.Fatalf("retried RecoverHead = %+v, %v", rep, err)
+		}
+	})
+
+	t.Run("activation CAS error that applied completes canonical manifest", func(t *testing.T) {
+		base, _ := seedOnlineMigrationBase(t)
+		wrapped := &appliedErrorCASStore{Store: base, appliedErr: errors.New("syncPublishedDir failed")}
+		rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](wrapped), "events")
+		if err != nil || rep.ActivationSnapshotID == "" {
+			t.Fatalf("MigrateIndexFirst(applied CAS error) = %+v, %v", rep, err)
+		}
+		if ok, _ := base.Exists(t.Context(), "datasets/events/segments/"+string(rep.ActivationSnapshotID)+"/manifest.json"); !ok {
+			t.Fatal("expected activation canonical manifest published after reconciled CAS")
+		}
+	})
 }

@@ -426,6 +426,16 @@ func (c viewCores) resolvePendingHead(ctx context.Context, pointed SnapshotID) (
 	id := c.search[0].id
 	staged, err := c.search[0].history.PeekStaged(ctx, pointed)
 	if err == nil {
+		if !staged.Pending {
+			return toSnapshot(staged), true, nil
+		}
+		if len(c.search) > 1 {
+			if committed, cErr := firstFound(c.search[1:], func(d *dataset) (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, pointed)) }); cErr == nil {
+				return committed, true, nil
+			} else if !isAbsence(cErr) {
+				return nil, false, fmt.Errorf("failed to resolve the head of %s: %w", id, cErr)
+			}
+		}
 		parent := staged.Manifest.ParentSnapshotID
 		if parent == "" {
 			return nil, false, fmt.Errorf("lode: dataset %s has no snapshot: %w", id, ErrNotFound)
