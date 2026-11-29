@@ -120,8 +120,8 @@ func writeAndRead(b *testing.B, ds *lode.Records[lode.D], i int) {
 	}
 }
 
-// countedRoot opens a root over a new bucket whose S3 requests are counted.
-func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*lode.Root, *requestCounter) {
+// countedStore opens a new bucket whose S3 requests are counted.
+func countedStore(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*Store, *requestCounter) {
 	b.Helper()
 	requests := &requestCounter{calls: map[string]int{}}
 	store := setupBenchBucket(b, func(ctx context.Context) (*s3.Client, error) {
@@ -133,6 +133,13 @@ func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, erro
 			o.APIOptions = append(o.APIOptions, requests.countOperation)
 		}), nil
 	})
+	return store, requests
+}
+
+// countedRoot opens a root over a new bucket whose S3 requests are counted.
+func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*lode.Root, *requestCounter) {
+	b.Helper()
+	store, requests := countedStore(b, newClient)
 	return lode.Open(lode.Use(store)), requests
 }
 
@@ -183,8 +190,8 @@ func BenchmarkS3_HiveSelectiveRetrieval(b *testing.B) {
 	}
 	for _, backend := range benchBackends {
 		b.Run(backend.name, func(b *testing.B) {
-			root, requests := countedRoot(b, backend.newClient)
-			ds, err := root.Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
+			store, requests := countedStore(b, backend.newClient)
+			ds, err := lode.Open(lode.Use(store)).Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -198,14 +205,14 @@ func BenchmarkS3_HiveSelectiveRetrieval(b *testing.B) {
 					b.Fatal(wErr)
 				}
 			}
-			view, err := ds.View(b.Context())
-			if err != nil {
-				b.Fatal(err)
-			}
 			requests.reset()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
+				view, vErr := lode.OpenReadOnly(lode.Use(store)).Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
+				if vErr != nil {
+					b.Fatal(vErr)
+				}
 				count := 0
 				for loaded, mErr := range view.Manifests(b.Context(), targetPart, lode.ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
 					if mErr != nil {
