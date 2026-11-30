@@ -570,3 +570,25 @@ func TestStagedPendingCommit_SweepKeepsDataAndMissingDataFailsCompletion(t *test
 		}
 	})
 }
+
+func TestWrite_PropagatesReadErrorOnConcurrentManifestCompletion(t *testing.T) {
+	t.Parallel()
+	mem := NewMemory()
+	faulty := testutil.NewFaultStore(mem)
+	readFault := errors.New("injected: transient Get fault")
+	completed := false
+	faulty.SetBeforePut(func(p string) {
+		if !completed && strings.HasSuffix(p, "/manifest.json") {
+			completed = true
+			if _, wErr := tryWrite(t, mem, jsonl, R(D{"seq": 2})); wErr != nil {
+				t.Errorf("concurrent completer Write = %v", wErr)
+			}
+			faulty.SetGetError(readFault, p)
+		}
+	})
+
+	_, err := tryWrite(t, faulty, jsonl, R(D{"seq": 1}))
+	if !errors.Is(err, readFault) || errors.Is(err, ErrPathExists) {
+		t.Fatalf("Write after concurrent completion + Get fault = %v, want %v without ErrPathExists", err, readFault)
+	}
+}
