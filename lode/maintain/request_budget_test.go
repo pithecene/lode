@@ -167,11 +167,11 @@ func copyBudgetManifest(tb testing.TB, store lode.Store, id lode.SnapshotID, par
 func addBudgetControls(tb testing.TB, store lode.Store, spec budgetSpec) {
 	tb.Helper()
 	for i := range spec.Orphans {
-		key := budgetGrammar.DataFilePath(budgetDataset, string(history.NewID()), fmt.Sprintf("day=2026-12-01/run_id=orphan-%03d", i), "part-0.jsonl")
+		key := budgetGrammar.DataFilePath(budgetDataset, history.NewID(), fmt.Sprintf("day=2026-12-01/run_id=orphan-%03d", i), "part-0.jsonl")
 		mustPut(tb, store, key, "{}\n")
 	}
 	for range spec.Staged {
-		mustPut(tb, store, budgetGrammar.StagedAttemptPath(budgetDataset, string(history.NewID()), 0), "{}")
+		mustPut(tb, store, budgetGrammar.StagedAttemptPath(budgetDataset, history.NewID(), 0), "{}")
 	}
 }
 
@@ -355,7 +355,7 @@ func newBudgetStore(inner lode.RangeStore, latency time.Duration) *budgetStore {
 }
 
 func (b *budgetStore) reset() {
-	b.RequestMeter.Reset()
+	b.Reset()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls = make(map[string]int64)
@@ -387,7 +387,7 @@ func (b *budgetStore) measure(fn func()) phaseBudget {
 	wall := time.Since(start)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return phaseBudget{Stats: b.RequestMeter.Snapshot(), Calls: maps.Clone(b.calls), NotFound: maps.Clone(b.notFound), Wall: wall}
+	return phaseBudget{Stats: b.Snapshot(), Calls: maps.Clone(b.calls), NotFound: maps.Clone(b.notFound), Wall: wall}
 }
 
 func (p phaseBudget) mutations() int64 { return p.Stats.Puts + p.Stats.Deletes + p.Stats.CAS }
