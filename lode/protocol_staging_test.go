@@ -44,48 +44,62 @@ func TestManifestValidation_StrictAllowlists(t *testing.T) {
 			mutate: func(m *Manifest) { m.Partitioner = "hive-indexed" },
 		},
 		{
-			name:   "protocol set on 1.2.0",
-			mutate: func(m *Manifest) { m.PublicationProtocol = PublicationProtocolCanonical },
+			name: "protocol set on 1.2.0",
+			mutate: func(m *Manifest) {
+				m.FormatVersion = "1.2.0"
+				m.PublicationProtocol = PublicationProtocolCanonical
+				m.PartitionIndex = ""
+			},
+		},
+		{
+			name: "partition_index set on 1.2.0",
+			hive: true,
+			mutate: func(m *Manifest) {
+				m.FormatVersion = "1.2.0"
+				m.PublicationProtocol = ""
+				m.PartitionIndex = PartitionIndexComplete
+			},
 		},
 		{
 			name:   "1.3.0 unpartitioned missing protocol",
-			mutate: func(m *Manifest) { m.FormatVersion = "1.3.0" },
+			mutate: func(m *Manifest) { m.PublicationProtocol = "" },
 		},
 		{
-			name: "1.3.0 unpartitioned wrong protocol",
-			mutate: func(m *Manifest) {
-				m.FormatVersion = "1.3.0"
-				m.PublicationProtocol = PublicationProtocolIndexFirst
-			},
+			name:   "1.3.0 unpartitioned wrong protocol",
+			mutate: func(m *Manifest) { m.PublicationProtocol = PublicationProtocolIndexFirst },
 		},
 		{
-			name: "1.3.0 unpartitioned canonical protocol valid",
-			mutate: func(m *Manifest) {
-				m.FormatVersion = "1.3.0"
-				m.PublicationProtocol = PublicationProtocolCanonical
-			},
+			name:   "1.3.0 unpartitioned partition_index rejected",
+			mutate: func(m *Manifest) { m.PartitionIndex = PartitionIndexComplete },
+		},
+		{
+			name:   "1.3.0 unpartitioned canonical protocol valid",
+			mutate: func(*Manifest) {},
 			wantOk: true,
 		},
 		{
 			name:   "1.3.0 hive missing protocol",
 			hive:   true,
-			mutate: func(m *Manifest) { m.FormatVersion = "1.3.0" },
+			mutate: func(m *Manifest) { m.PublicationProtocol = "" },
 		},
 		{
 			name: "1.3.0 hive wrong protocol",
 			hive: true,
 			mutate: func(m *Manifest) {
-				m.FormatVersion = "1.3.0"
 				m.PublicationProtocol = PublicationProtocolCanonical
 			},
 		},
 		{
-			name: "1.3.0 hive index-first protocol valid",
+			name: "1.3.0 hive unknown partition_index rejected",
 			hive: true,
 			mutate: func(m *Manifest) {
-				m.FormatVersion = "1.3.0"
-				m.PublicationProtocol = PublicationProtocolIndexFirst
+				m.PartitionIndex = "partial"
 			},
+		},
+		{
+			name:   "1.3.0 hive index-first protocol valid",
+			hive:   true,
+			mutate: func(*Manifest) {},
 			wantOk: true,
 		},
 	}
@@ -131,25 +145,33 @@ func TestWriter_RevalidatesHeadProtocolOnAdvance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate another process advancing latest to a format 1.3.0 canonical-v1 snapshot.
+	// Simulate another process advancing latest to a head with incompatible
+	// settings after staleWriter already verified first.ID.
 	second, err := tryWrite(t, store, jsonl, R(D{"a": 2}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := "datasets/events/snapshots/" + string(second.ID) + "/manifest.json"
 	m := readManifest(t, store, p)
-	m.FormatVersion = "1.3.0"
-	m.PublicationProtocol = PublicationProtocolCanonical
+	m.Compressor = "gzip"
 	writeManifestAt(t, store, p, m)
 
-	if _, err := staleWriter.Write(t.Context(), R(D{"a": 3}), nil); !errors.Is(err, ErrSettingsMismatch) || !strings.Contains(err.Error(), "publication protocol mismatch") {
-		t.Fatalf("stale Write = %v, want publication protocol ErrSettingsMismatch", err)
+	if _, err := staleWriter.Write(t.Context(), R(D{"a": 3}), nil); !errors.Is(err, ErrSettingsMismatch) || !strings.Contains(err.Error(), "compressor mismatch") {
+		t.Fatalf("stale Write = %v, want compressor ErrSettingsMismatch", err)
 	}
 	if _, err := staleWriter.Expire(t.Context(), ExpireRequest{IDs: []SnapshotID{first.ID}}); !errors.Is(err, ErrSettingsMismatch) {
 		t.Fatalf("stale Expire = %v, want ErrSettingsMismatch", err)
 	}
 	if _, err := staleWriter.Sweep(t.Context(), SweepRequest{Grace: time.Minute}); !errors.Is(err, ErrSettingsMismatch) {
 		t.Fatalf("stale Sweep = %v, want ErrSettingsMismatch", err)
+	}
+
+	// Verify publication protocol mismatch classification directly.
+	mine := staleWriter.settings()
+	other := mine
+	other.protocol = PublicationProtocolIndexFirst
+	if mErr := mine.mismatch(other); !errors.Is(mErr, ErrSettingsMismatch) || !strings.Contains(mErr.Error(), "publication protocol mismatch") {
+		t.Fatalf("protocol mismatch = %v, want publication protocol ErrSettingsMismatch", mErr)
 	}
 }
 
@@ -374,10 +396,10 @@ func TestManifests_EmptyPartitionSemantics(t *testing.T) {
 		t.Fatalf("empty leaf partition = %v, %v; want 0 items, nil", got, err)
 	}
 
-	// Existing dataset + partial-segment subtree match -> yields indexed snapshots in subtree.
+	// Existing dataset + partial-segment subtree match -> yields both completed r0 and r1.
 	subtree, err := collect(ds.Manifests(ctx, mustPart("day=2026-11-28"), ManifestListOptions{}))
-	if err != nil || len(subtree) != 1 || subtree[0].Ref.ID != committed.ID {
-		t.Fatalf("matching subtree = %v, %v; want [%s], nil", subtree, err, committed.ID)
+	if err != nil || len(subtree) != 2 || subtree[1].Ref.ID != committed.ID {
+		t.Fatalf("matching subtree = %v, %v; want [r0 %s], nil", subtree, err, committed.ID)
 	}
 
 	// Existing dataset + unmatched subtree -> 0 items, nil error.

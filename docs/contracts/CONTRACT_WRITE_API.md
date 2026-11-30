@@ -229,11 +229,11 @@ See [`CONTRACT_COMPLEXITY.md`](CONTRACT_COMPLEXITY.md) for complete bounds.
 
 | Operation | Store Calls (warm) | Memory |
 |-----------|-------------------|--------|
-| `Records.Write` (unpartitioned) | 5–6 fixed (`Put` data + `Put` staged + `CompareAndSwap` + `Put` manifest + `Get` pointer + `Delete` staged) | O(R + encoded) |
-| `Records.Write` (`P` partitions) | `2P + 4` to `2P + 5` | O(R + encoded) |
-| `Blobs.Write` | 5–6 fixed | O(payload) |
-| `Blobs.StreamWrite` | 5–6 fixed | O(1) streaming |
-| `Records.StreamWrite` | 5–6 fixed | O(1) streaming |
+| `Records.Write` (unpartitioned) | 6–7 fixed (`Put` data + `Put` staged + `Exists` abort fence + `CompareAndSwap` + `Put` manifest + `Get` pointer + `Delete` staged) | O(R + encoded) |
+| `Records.Write` (`P` partitions) | `2P + 6` to `2P + 8` (`P` data `Put` + `P` reference `Put` + `Put` staged + `Exists` abort fence + `CompareAndSwap` + `Put` canonical + `Get` pointer + `Delete` staged; +1 `index-complete.json` `Put` on initial commit) | O(R + encoded) |
+| `Blobs.Write` | 6–7 fixed | O(payload) |
+| `Blobs.StreamWrite` | 6–7 fixed | O(1) streaming |
+| `Records.StreamWrite` | 6–7 fixed | O(1) streaming |
 
 Hot-path writes after open MUST NOT invoke `Store.List`.
 

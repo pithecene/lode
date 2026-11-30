@@ -44,8 +44,27 @@ func TestRoot_RemoveDataset_LegacyPartitionOnlyHiveHead(t *testing.T) {
 	// Simulate a pre-v0.7.3 Hive snapshot that persisted only its partition
 	// manifest copy and has no canonical segments/<id>/manifest.json.
 	canonicalKey := "datasets/legacy_hive/segments/" + string(snap.ID) + "/manifest.json"
-	if err := store.Delete(ctx, canonicalKey); err != nil {
+	rcCanon, err := store.Get(ctx, canonicalKey)
+	if err != nil {
 		t.Fatal(err)
+	}
+	var canonBuf bytes.Buffer
+	if _, err := canonBuf.ReadFrom(rcCanon); err != nil {
+		t.Fatal(err)
+	}
+	errs.DiscardClose(rcCanon)
+	partManifestKey := "datasets/legacy_hive/partitions/day=2026-01-01/segments/" + string(snap.ID) + "/manifest.json"
+	if err := store.Put(ctx, partManifestKey, bytes.NewReader(canonBuf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	for _, del := range []string{
+		canonicalKey,
+		"datasets/legacy_hive/partitions/day=2026-01-01/segments/" + string(snap.ID) + "/reference",
+		"datasets/legacy_hive/index-complete.json",
+	} {
+		if err := store.Delete(ctx, del); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	if err := root.RemoveDataset(ctx, "legacy_hive"); err != nil {

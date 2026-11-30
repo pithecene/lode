@@ -94,6 +94,15 @@ type Kind[ID ~string, M any] interface {
 	NotExpired(ctx context.Context, id ID) (bool, error)
 }
 
+// CanonicalKind is optionally implemented by a Kind that knows when every
+// committed snapshot of its container has a canonical manifest at ManifestPath,
+// eliminating full-container fallback listings on canonical misses and scoping
+// full snapshot enumerations to the canonical directory.
+type CanonicalKind interface {
+	HasCanonicalAll(ctx context.Context) (bool, error)
+	CanonicalSnapshotsPrefix(ctx context.Context) (string, bool, error)
+}
+
 // Stager is implemented by a Kind whose commits must be loadable while
 // pending: a Volume merges its parent's blocks, and a dataset's writer
 // checks its settings against the head's manifest. For each commit that
@@ -118,6 +127,12 @@ type Stager[ID ~string] interface {
 type AttemptStager[ID ~string] interface {
 	Stager[ID]
 	StagedAttemptPath(id ID, attempt int) string
+}
+
+// AbortChecker is optionally implemented by a Kind whose uncommitted commits
+// an orphan sweep can fence after staging and before advancing the pointer.
+type AbortChecker[ID ~string] interface {
+	CheckNotAborted(ctx context.Context, id ID) error
 }
 
 const (
@@ -152,6 +167,7 @@ type History[ID ~string, M any] struct {
 	errs          Errors
 	stager        Stager[ID]
 	attemptStager AttemptStager[ID]
+	abortChecker  AbortChecker[ID]
 	// pointerPath is the head pointer object, fixed at construction.
 	pointerPath string
 	attempt     int
@@ -185,9 +201,10 @@ type History[ID ~string, M any] struct {
 func New[ID ~string, M any](store Store, kind Kind[ID, M], pointerPath, noun string, errs Errors) History[ID, M] {
 	stager, _ := kind.(Stager[ID])
 	attemptStager, _ := kind.(AttemptStager[ID])
+	abortChecker, _ := kind.(AbortChecker[ID])
 	return History[ID, M]{
 		noun: noun, store: store, kind: kind, errs: errs,
-		stager: stager, attemptStager: attemptStager, pointerPath: pointerPath,
+		stager: stager, attemptStager: attemptStager, abortChecker: abortChecker, pointerPath: pointerPath,
 	}
 }
 
@@ -394,7 +411,17 @@ func (h *History[ID, M]) Snapshot(ctx context.Context, id ID) (*Snapshot[ID, M],
 // and CONTRACT_COMPLEXITY bounds degraded Latest/Snapshot at O(N) in listed
 // keys. Snapshots orders the entries itself, within its own S log S bound.
 func (h *History[ID, M]) manifests(ctx context.Context) ([]manifestEntry[ID], error) {
-	paths, err := h.store.List(ctx, h.kind.SnapshotsPrefix())
+	prefix := h.kind.SnapshotsPrefix()
+	if ck, ok := h.kind.(CanonicalKind); ok {
+		cPrefix, useCanonical, err := ck.CanonicalSnapshotsPrefix(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list snapshots: %w", err)
+		}
+		if useCanonical {
+			prefix = cPrefix
+		}
+	}
+	paths, err := h.store.List(ctx, prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list snapshots: %w", err)
 	}
@@ -726,6 +753,12 @@ func (h *History[ID, M]) hasManifest(ctx context.Context, id ID) (bool, error) {
 	if err != nil || exists {
 		return exists, err
 	}
+	if ck, ok := h.kind.(CanonicalKind); ok {
+		canonicalAll, ckErr := ck.HasCanonicalAll(ctx)
+		if ckErr != nil || canonicalAll {
+			return false, ckErr
+		}
+	}
 	entries, err := h.manifests(ctx)
 	if err != nil {
 		return false, err
@@ -1053,6 +1086,9 @@ func (h *History[ID, M]) Advance(ctx context.Context, expected string, id ID, ma
 		return fmt.Errorf("failed to stage %s: %w", h.noun, err)
 	}
 	cleanupStaged := stagedWrote || h.stagedWrote
+	if abortErr := h.checkNotAborted(ctx, id, cleanup, cleanupStaged); abortErr != nil {
+		return abortErr
+	}
 	head, err := h.advancePointer(ctx, expected, id, cleanup, cleanupStaged)
 	if err != nil {
 		return err
@@ -1076,6 +1112,22 @@ func (h *History[ID, M]) Advance(ctx context.Context, expected string, id ID, ma
 	}
 	if head == id {
 		h.remember(id, string(id))
+	}
+	return nil
+}
+
+func (h *History[ID, M]) checkNotAborted(ctx context.Context, id ID, cleanup stagedCleanup[ID], cleanupStaged bool) error {
+	if h.abortChecker == nil {
+		return nil
+	}
+	if err := h.abortChecker.CheckNotAborted(ctx, id); err != nil {
+		if cleanupStaged {
+			h.unstagePublished(ctx, cleanup)
+		}
+		h.stagedID = ""
+		h.stagedCount = 0
+		h.stagedWrote = false
+		return err
 	}
 	return nil
 }

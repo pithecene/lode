@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pithecene/lode/internal/history"
+	"github.com/pithecene/lode/internal/partref"
 )
 
 const reindexCleanupTimeout = 10 * time.Second
@@ -66,8 +67,11 @@ func (r sweepRun) mayReindex(id SnapshotID) bool {
 // partition without a listed manifest of the snapshot. It decides from the
 // listing alone, so a complete index costs no store call.
 func (r sweepRun) indexGap(id SnapshotID) bool {
-	indexed := make(map[string]struct{}, len(r.inv.manifests[id]))
+	indexed := make(map[string]struct{}, len(r.inv.manifests[id])+len(r.inv.references[id]))
 	for _, p := range r.inv.manifests[id] {
+		indexed[r.ds.layout.extractPartitionPath(p)] = struct{}{}
+	}
+	for _, p := range r.inv.references[id] {
 		indexed[r.ds.layout.extractPartitionPath(p)] = struct{}{}
 	}
 	return slices.ContainsFunc(r.inv.dataOf[id], func(p string) bool {
@@ -80,12 +84,11 @@ func (r sweepRun) indexGap(id SnapshotID) bool {
 	})
 }
 
-// reindexOne copies the canonical manifest of snapshot id, unchanged, to
-// every partition path its objects derive that the listing does not show. The
-// canonical manifest, not the listing, decides the partitions. A copy
-// persisted while an expiry recorded the snapshot is removed again, so the
-// repair never restores a manifest that the expiry deleted. It reports
-// whether copies created by this run remain, including when it fails.
+type repairTarget struct {
+	path string
+	data []byte
+}
+
 func (r sweepRun) reindexOne(ctx context.Context, id SnapshotID) (bool, error) {
 	canonical := r.ds.layout.manifestPath(r.ds.id, id)
 	data, m, err := r.ds.readCanonical(ctx, id, canonical)
@@ -95,12 +98,12 @@ func (r sweepRun) reindexOne(ctx context.Context, id SnapshotID) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// The tombstone check runs even after a failed write: a copy created
-	// before the failure must not outlive an expiry either.
-	// Only the snapshot's own data objects name its partitions: an ObjectRef
-	// outside them (§Mixed Snapshots) never places a copy in this dataset.
 	owned := r.ds.splitObjects(id, m.Objects).owned
-	persisted, uncertain, putErr := r.persistMissing(ctx, id, r.ds.allManifestPaths(id, nil, owned), data)
+	targets, err := r.repairTargets(id, m, owned, data)
+	if err != nil {
+		return false, err
+	}
+	persisted, uncertain, putErr := r.persistMissing(ctx, id, targets)
 	reindexed := len(persisted) > 0
 	if uncertain != "" {
 		persisted = append(persisted, uncertain)
@@ -122,25 +125,46 @@ func (r sweepRun) reindexOne(ctx context.Context, id SnapshotID) (bool, error) {
 	return present, errors.Join(putErr, err, existsErr)
 }
 
-// persistMissing creates a copy of data at each partition path of snapshot
-// id that the listing does not show. It returns confirmed copies (hypothetical
-// in a dry run) and the path of a failed Put that may have reached storage.
-func (r sweepRun) persistMissing(ctx context.Context, id SnapshotID, paths []string, data []byte) ([]string, string, error) {
+func (r sweepRun) repairTargets(id SnapshotID, m *Manifest, owned []ObjectRef, canonicalData []byte) ([]repairTarget, error) {
+	if m.PublicationProtocol == PublicationProtocolIndexFirst {
+		refPaths := r.ds.allReferencePaths(id, nil, owned)
+		targets := make([]repairTarget, 0, len(refPaths))
+		for _, p := range refPaths {
+			part := r.ds.layout.extractPartitionPath(p)
+			refBytes, err := partref.EncodeReference(string(r.ds.id), string(id), part)
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, repairTarget{path: p, data: refBytes})
+		}
+		return targets, nil
+	}
 	canonical := r.ds.layout.manifestPath(r.ds.id, id)
-	var persisted []string
+	paths := r.ds.allManifestPaths(id, nil, owned)
+	targets := make([]repairTarget, 0, len(paths))
 	for _, p := range paths {
-		if p == canonical || slices.Contains(r.inv.manifests[id], p) {
+		if p != canonical {
+			targets = append(targets, repairTarget{path: p, data: canonicalData})
+		}
+	}
+	return targets, nil
+}
+
+func (r sweepRun) persistMissing(ctx context.Context, id SnapshotID, targets []repairTarget) ([]string, string, error) {
+	var persisted []string
+	for _, t := range targets {
+		if slices.Contains(r.inv.manifests[id], t.path) || slices.Contains(r.inv.references[id], t.path) {
 			continue
 		}
-		mayHavePersisted, putErr := r.persistCopy(ctx, p, data)
+		mayHavePersisted, putErr := r.persistCopy(ctx, t.path, t.data)
 		if putErr != nil {
 			if mayHavePersisted {
-				return persisted, p, putErr
+				return persisted, t.path, putErr
 			}
 			return persisted, "", putErr
 		}
 		if mayHavePersisted {
-			persisted = append(persisted, p)
+			persisted = append(persisted, t.path)
 		}
 	}
 	return persisted, "", nil

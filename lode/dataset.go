@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pithecene/lode/internal/errs"
@@ -19,7 +21,7 @@ import (
 
 const (
 	manifestSchemaName    = "lode-manifest"
-	manifestFormatVersion = "1.2.0"
+	manifestFormatVersion = "1.3.0"
 )
 
 // -----------------------------------------------------------------------------
@@ -264,14 +266,17 @@ func resolveViewConfig(opts []ViewOption) (*viewConfig, error) {
 // -----------------------------------------------------------------------------
 
 type dataset struct {
-	id             DatasetID
-	store          Store
-	layout         *pathLayout
-	sem            chan struct{}
-	codec          codecIdentity
-	components     components
-	anchorID       SnapshotID
-	anchorManifest []byte // private copy of the validated manifest
+	id                   DatasetID
+	store                Store
+	layout               *pathLayout
+	sem                  chan struct{}
+	readOnly             bool
+	indexComplete        atomic.Bool
+	verifiedCompleteHead atomic.Pointer[SnapshotID]
+	codec                codecIdentity
+	components           components
+	anchorID             SnapshotID
+	anchorManifest       []byte // private copy of the validated manifest
 	// anchorLegacyPaths is the 1.1.0 paths object of the anchor manifest,
 	// which the JSON copy omits because the field is unexported.
 	anchorLegacyPaths *legacyManifestPaths
@@ -284,6 +289,7 @@ type writer struct {
 	verifiedHead    SnapshotID
 	pendingHead     SnapshotID
 	pendingManifest *Manifest
+	completeHead    *Manifest
 	// writes are the components a write uses: the caller's, or the head's
 	// under WithRecordedComponents. The dataset's components stay the
 	// caller's, which resolve a snapshot's recorded names for reads.
@@ -302,14 +308,104 @@ func codecOf[T any](c Codec[T]) codecIdentity {
 }
 
 type datasetKind struct {
-	id      DatasetID
-	paths   *pathLayout
-	store   Store
-	expired tombstones
+	id                   DatasetID
+	paths                *pathLayout
+	store                Store
+	expired              tombstones
+	indexComplete        *atomic.Bool
+	verifiedCompleteHead *atomic.Pointer[SnapshotID]
 }
 
 func newDatasetKind(id DatasetID, l *pathLayout, store Store) datasetKind {
 	return datasetKind{id: id, paths: l, store: store, expired: tombstones{store: store, paths: l, dataset: id}}
+}
+
+func (k datasetKind) HasCanonicalAll(ctx context.Context) (bool, error) {
+	if !k.paths.supportsPartitions() {
+		return true, nil
+	}
+	ok, err := k.hasIndexMarker(ctx)
+	if err != nil || !ok {
+		return false, err
+	}
+	return k.pointerPreservesCanonicalAll(ctx)
+}
+
+func (k datasetKind) hasIndexMarker(ctx context.Context) (bool, error) {
+	if k.indexComplete != nil && k.indexComplete.Load() {
+		return true, nil
+	}
+	ok, err := k.store.Exists(ctx, k.paths.indexCompletePath(k.id))
+	if err != nil {
+		return false, err
+	}
+	if ok && k.indexComplete != nil {
+		k.indexComplete.Store(true)
+	}
+	return ok, nil
+}
+
+func (k datasetKind) pointerPreservesCanonicalAll(ctx context.Context) (bool, error) {
+	rc, err := k.store.Get(ctx, k.paths.latestPointerPath(k.id))
+	if errors.Is(err, ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	raw, readErr := io.ReadAll(rc)
+	errs.DiscardClose(rc)
+	if readErr != nil {
+		return false, readErr
+	}
+	pointed := SnapshotID(strings.TrimSpace(string(raw)))
+	if pointed == "" || pointed == history.RemovedPointer || !history.IsGeneratedID(pointed) {
+		return true, nil
+	}
+	if k.verifiedCompleteHead != nil {
+		if cur := k.verifiedCompleteHead.Load(); cur != nil && *cur == pointed {
+			return true, nil
+		}
+	}
+	return k.inspectPointedCanonical(ctx, pointed)
+}
+
+func (k datasetKind) inspectPointedCanonical(ctx context.Context, pointed SnapshotID) (bool, error) {
+	mrc, mErr := k.store.Get(ctx, k.ManifestPath(pointed))
+	if errors.Is(mErr, ErrNotFound) {
+		staged, sErr := k.store.Exists(ctx, k.StagedAttemptPath(pointed, 0))
+		if sErr != nil {
+			return false, sErr
+		}
+		return staged, nil
+	}
+	if mErr != nil {
+		return false, mErr
+	}
+	defer func() { errs.DiscardClose(mrc) }()
+	m, dErr := k.Decode(pointed, mrc)
+	if dErr != nil {
+		return false, dErr
+	}
+	if m.PartitionIndex != PartitionIndexComplete {
+		return false, nil
+	}
+	if k.verifiedCompleteHead != nil {
+		copied := pointed
+		k.verifiedCompleteHead.Store(&copied)
+	}
+	return true, nil
+}
+
+func (k datasetKind) CanonicalSnapshotsPrefix(ctx context.Context) (string, bool, error) {
+	if !k.paths.supportsPartitions() {
+		return k.paths.canonicalSnapshotsPrefix(k.id), true, nil
+	}
+	all, err := k.HasCanonicalAll(ctx)
+	if err != nil || !all {
+		return "", false, err
+	}
+	return k.paths.canonicalSnapshotsPrefix(k.id), true, nil
 }
 
 func (k datasetKind) StagedPath(id SnapshotID) string {
@@ -321,6 +417,17 @@ func (k datasetKind) StagedAttemptPath(id SnapshotID, attempt int) string {
 }
 
 func (datasetKind) StagesCommit(string) bool { return true }
+
+func (k datasetKind) CheckNotAborted(ctx context.Context, id SnapshotID) error {
+	aborted, err := k.store.Exists(ctx, k.paths.abortedPath(k.id, id))
+	if err != nil {
+		return fmt.Errorf("failed to check commit abort fence: %w", err)
+	}
+	if aborted {
+		return fmt.Errorf("lode: commit %s was aborted by sweep", id)
+	}
+	return nil
+}
 
 func (k datasetKind) SnapshotsPrefix() string { return k.paths.snapshotsPrefix(k.id) }
 func (k datasetKind) ManifestPath(id SnapshotID) string {
@@ -381,6 +488,8 @@ var (
 	_ history.Kind[SnapshotID, Manifest] = datasetKind{}
 	_ history.Stager[SnapshotID]         = datasetKind{}
 	_ history.AttemptStager[SnapshotID]  = datasetKind{}
+	_ history.AbortChecker[SnapshotID]   = datasetKind{}
+	_ history.CanonicalKind              = datasetKind{}
 )
 
 func toSnapshot(s *history.Snapshot[SnapshotID, Manifest]) *Snapshot {
@@ -395,17 +504,126 @@ func fromHistory(s *history.Snapshot[SnapshotID, Manifest], err error) (*Snapsho
 }
 
 func newDataset(id DatasetID, store Store, l *pathLayout, sem chan struct{}) *dataset {
-	return &dataset{
-		id:      id,
-		store:   store,
-		layout:  l,
-		sem:     sem,
-		history: history.New(store, newDatasetKind(id, l, store), l.latestPointerPath(id), "manifest", historyErrors),
+	d := &dataset{
+		id:     id,
+		store:  store,
+		layout: l,
+		sem:    sem,
 	}
+	if !l.supportsPartitions() {
+		d.indexComplete.Store(true)
+	}
+	kind := newDatasetKind(id, l, store)
+	kind.indexComplete = &d.indexComplete
+	kind.verifiedCompleteHead = &d.verifiedCompleteHead
+	d.history = history.New(store, kind, l.latestPointerPath(id), "manifest", historyErrors)
+	return d
+}
+
+func (d *dataset) hasCanonicalAll(ctx context.Context) (bool, error) {
+	kind := newDatasetKind(d.id, d.layout, d.store)
+	kind.indexComplete = &d.indexComplete
+	kind.verifiedCompleteHead = &d.verifiedCompleteHead
+	return kind.HasCanonicalAll(ctx)
+}
+
+func (d *dataset) rememberCompleteHead(id SnapshotID) {
+	if id == "" {
+		return
+	}
+	copied := id
+	d.verifiedCompleteHead.Store(&copied)
+}
+
+func (d *dataset) hasCompleteHead(id SnapshotID) bool {
+	if id == "" {
+		return false
+	}
+	cur := d.verifiedCompleteHead.Load()
+	return cur != nil && *cur == id
 }
 
 // ID returns the dataset's identifier.
 func (d *dataset) ID() DatasetID { return d.id }
+
+// IndexComplete reports whether selective partition enumeration via Manifests
+// is complete across the dataset's committed history without requiring an
+// unfiltered scan. Always true on unpartitioned layouts.
+func (d *dataset) IndexComplete(ctx context.Context) (bool, error) {
+	if !d.layout.supportsPartitions() {
+		return true, nil
+	}
+	err := d.verifyLiveAndIndexComplete(ctx, true)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, ErrIndexIncomplete) || errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (d *dataset) verifyLiveAndIndexComplete(ctx context.Context, requireComplete bool) error {
+	pointed, ptrErr := d.history.ReadPointer(ctx)
+	if ptrErr != nil && !errors.Is(ptrErr, ErrNotFound) {
+		return ptrErr
+	}
+	if !requireComplete {
+		return nil
+	}
+	if err := d.refreshIndexComplete(ctx); err != nil {
+		return err
+	}
+	if !d.indexComplete.Load() {
+		return d.missingIndexCompleteErr(ctx)
+	}
+	if ptrErr == nil && d.hasCompleteHead(pointed) {
+		return nil
+	}
+	return d.verifyCurrentHeadComplete(ctx)
+}
+
+func (d *dataset) missingIndexCompleteErr(ctx context.Context) error {
+	committed, err := d.history.HasCommitted(ctx)
+	if err != nil {
+		return err
+	}
+	if !committed {
+		return ErrNotFound
+	}
+	return fmt.Errorf("lode: dataset %s: %w", d.id, ErrIndexIncomplete)
+}
+
+func (d *dataset) verifyCurrentHeadComplete(ctx context.Context) error {
+	headSnap, err := fromHistory(d.history.Head(ctx))
+	if errors.Is(err, ErrNoSnapshots) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if headSnap.PartitionIndex != PartitionIndexComplete {
+		return fmt.Errorf("lode: dataset %s head %s lacks complete partition index: %w", d.id, headSnap.ID, ErrIndexIncomplete)
+	}
+	d.rememberCompleteHead(headSnap.ID)
+	return nil
+}
+
+func (d *dataset) refreshIndexComplete(ctx context.Context) error {
+	if !d.layout.supportsPartitions() {
+		d.indexComplete.Store(true)
+		return nil
+	}
+	if d.readOnly && d.indexComplete.Load() {
+		return nil
+	}
+	ok, err := d.store.Exists(ctx, d.layout.indexCompletePath(d.id))
+	if err != nil {
+		return fmt.Errorf("failed to check index completeness: %w", err)
+	}
+	d.indexComplete.Store(ok)
+	return nil
+}
 
 // Snapshot loads a snapshot by ID. When opened with WithAnchor(id), the
 // already-loaded immutable anchor snapshot is returned without another Get.
@@ -446,7 +664,22 @@ func findSnapshot(ctx context.Context, candidates []*dataset, id SnapshotID) (*S
 	if expired := candidates[0].tombstones().expiredError(ctx, id); expired != nil {
 		return nil, expired
 	}
+	if allCanonicalCandidates(ctx, candidates) {
+		return nil, err
+	}
 	return firstFound(candidates, scanned)
+}
+
+func allCanonicalCandidates(ctx context.Context, candidates []*dataset) bool {
+	for _, c := range candidates {
+		if !c.layout.supportsPartitions() {
+			continue
+		}
+		if ok, err := c.hasCanonicalAll(ctx); err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func loadedManifest(s *history.Snapshot[SnapshotID, Manifest], err error) (*Snapshot, error) {

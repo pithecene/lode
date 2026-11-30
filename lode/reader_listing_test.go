@@ -566,9 +566,9 @@ func TestView_ListPartitions_RejectsNoncanonicalPartitions(t *testing.T) {
 	t.Parallel()
 	t.Run("canonical manifest fallback", func(t *testing.T) {
 		store, ds, snap := writeSingleDayHive(t)
-		// Remove the partition manifest copy so ListPartitions loads the canonical
+		// Remove the partition reference so ListPartitions loads the canonical
 		// manifest, whose object path was rewritten with a backslash in its partition.
-		if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day=a/segments/"+string(snap.ID)+"/manifest.json"); err != nil {
+		if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day=a/segments/"+string(snap.ID)+"/reference"); err != nil {
 			t.Fatal(err)
 		}
 		canonical := "datasets/test-ds/segments/" + string(snap.ID) + "/manifest.json"
@@ -665,7 +665,7 @@ func TestView_ListManifests_CanonicalOnly(t *testing.T) {
 	unindex := func(id SnapshotID, days ...string) {
 		t.Helper()
 		for _, day := range days {
-			if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day="+day+"/segments/"+string(id)+"/manifest.json"); err != nil {
+			if err := store.Delete(t.Context(), "datasets/test-ds/partitions/day="+day+"/segments/"+string(id)+"/reference"); err != nil {
 				t.Fatal(err)
 			}
 		}

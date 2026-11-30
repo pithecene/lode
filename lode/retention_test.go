@@ -30,7 +30,16 @@ import (
 type hookStore struct {
 	Store
 	onList   func(prefix string, keys []string)
+	onGet    func(path string)
 	onDelete func(path string) error
+}
+
+func (h *hookStore) Get(ctx context.Context, p string) (io.ReadCloser, error) {
+	rc, err := h.Store.Get(ctx, p)
+	if err == nil && h.onGet != nil {
+		h.onGet(p)
+	}
+	return rc, err
 }
 
 func (h *hookStore) List(ctx context.Context, prefix string) ([]string, error) {
@@ -580,6 +589,16 @@ func TestExpire_DryRun(t *testing.T) {
 			expired = append(expired, writeRun(t, ds, "a", "x", "y").ID)
 		}
 		writeRun(t, ds, "b", "x") // the head
+		for _, id := range expired {
+			canon := "datasets/events/segments/" + string(id) + "/manifest.json"
+			m := readManifest(t, store, canon)
+			m.FormatVersion = "1.2.0"
+			m.PublicationProtocol = ""
+			m.PartitionIndex = ""
+			rewriteManifest(t, store, canon, m)
+			rewriteManifest(t, store, "datasets/events/partitions/run_id=a/event_type=x/segments/"+string(id)+"/manifest.json", m)
+			rewriteManifest(t, store, "datasets/events/partitions/run_id=a/event_type=y/segments/"+string(id)+"/manifest.json", m)
+		}
 		want := map[string]int{}
 		for _, k := range storeKeys(t, store) {
 			for _, id := range expired {
@@ -855,9 +874,26 @@ func TestExpire_HeadResolution(t *testing.T) {
 		head := writeRun(t, ds, "b", "x")
 		// Data written before canonical manifests existed has only partition
 		// copies, and the pointer may name such a snapshot after self-heal.
-		if err := store.Delete(t.Context(), "datasets/events/segments/"+string(head.ID)+"/manifest.json"); err != nil {
-			t.Fatal(err)
+		headCanon := "datasets/events/segments/" + string(head.ID) + "/manifest.json"
+		m := readManifest(t, store, headCanon)
+		m.FormatVersion = "1.2.0"
+		m.PublicationProtocol = ""
+		m.PartitionIndex = ""
+		rewriteManifest(t, store, "datasets/events/partitions/run_id=b/event_type=x/segments/"+string(head.ID)+"/manifest.json", m)
+		firstCanon := "datasets/events/segments/" + string(first.ID) + "/manifest.json"
+		mFirst := readManifest(t, store, firstCanon)
+		mFirst.PartitionIndex = ""
+		rewriteManifest(t, store, firstCanon, mFirst)
+		for _, del := range []string{
+			headCanon,
+			"datasets/events/partitions/run_id=b/event_type=x/segments/" + string(head.ID) + "/reference",
+			"datasets/events/index-complete.json",
+		} {
+			if err := store.Delete(t.Context(), del); err != nil {
+				t.Fatal(err)
+			}
 		}
+		ds = newHiveRetention(t, store)
 
 		report, err := ds.Expire(t.Context(), ExpireRequest{Before: time.Now().Add(time.Hour)})
 		if err != nil {
@@ -1198,8 +1234,11 @@ func TestExpire_ReusedID(t *testing.T) {
 		// After selection saw only the tombstone, a snapshot reusing the ID
 		// writes a partition copy where the old inventory's copy was.
 		copyPath := dataDir + "/manifest.json"
-		hs.onList = func(string, []string) {
-			hs.onList = nil
+		hs.onGet = func(p string) {
+			if !strings.Contains(p, "/expired/") {
+				return
+			}
+			hs.onGet = nil
 			m := Manifest{SnapshotID: reused, Objects: []ObjectRef{{Path: dataDir + "/data/new", SizeBytes: 2}}}
 			rewriteManifest(t, mem, copyPath, &m)
 		}
@@ -1221,8 +1260,11 @@ func TestExpire_ReusedID(t *testing.T) {
 
 		// After selection sees only the tombstone, a new snapshot reuses the ID.
 		manifest := "datasets/events/snapshots/" + string(reused) + "/manifest.json"
-		hs.onList = func(string, []string) {
-			hs.onList = nil
+		hs.onGet = func(p string) {
+			if !strings.Contains(p, "/expired/") {
+				return
+			}
+			hs.onGet = nil
 			m := Manifest{SnapshotID: reused, Objects: []ObjectRef{{Path: "datasets/events/snapshots/" + string(reused) + "/data/new", SizeBytes: 2}}}
 			rewriteManifest(t, mem, manifest, &m)
 		}
@@ -1294,7 +1336,7 @@ func TestExpire_Resumption(t *testing.T) {
 
 		failPartitionManifest := errors.New("injected")
 		hs.onDelete = func(p string) error {
-			if strings.Contains(p, "partitions/") && strings.HasSuffix(p, "manifest.json") {
+			if strings.Contains(p, "partitions/") && strings.HasSuffix(p, "/reference") {
 				return failPartitionManifest
 			}
 			return nil
@@ -1490,22 +1532,16 @@ func TestEnumeration_ToleratesDeletion(t *testing.T) {
 		ds := newHiveRetention(t, hs)
 		gone := writeRun(t, ds, "a", "x")
 		kept := writeRun(t, ds, "b", "x")
-		paths := []string{
-			"datasets/events/segments/" + string(gone.ID) + "/manifest.json",
-			"datasets/events/partitions/run_id=a/event_type=x/segments/" + string(gone.ID) + "/manifest.json",
-		}
+		canonicalGone := "datasets/events/segments/" + string(gone.ID) + "/manifest.json"
+		refGone := "datasets/events/partitions/run_id=a/event_type=x/segments/" + string(gone.ID) + "/reference"
 		restore := func() {
-			for _, p := range paths {
-				rewriteManifest(t, mem, p, gone.Manifest)
-			}
+			rewriteManifest(t, mem, canonicalGone, gone.Manifest)
 		}
 		vanish := func() {
 			restore()
 			hs.onList = func(_ string, keys []string) {
-				for _, p := range paths {
-					if slices.Contains(keys, p) {
-						errs.IgnoreError(mem.Delete(t.Context(), p))
-					}
+				if slices.Contains(keys, canonicalGone) || slices.Contains(keys, refGone) {
+					errs.IgnoreError(mem.Delete(t.Context(), canonicalGone))
 				}
 			}
 		}
@@ -1524,13 +1560,13 @@ func TestEnumeration_ToleratesDeletion(t *testing.T) {
 
 		// When a canonical-only snapshot's manifest vanishes between List and Get,
 		// ListPartitions skips it without failing.
-		if err := mem.Delete(t.Context(), paths[1]); err != nil {
+		if err := mem.Delete(t.Context(), refGone); err != nil {
 			t.Fatal(err)
 		}
-		rewriteManifest(t, mem, paths[0], gone.Manifest)
+		rewriteManifest(t, mem, canonicalGone, gone.Manifest)
 		hs.onList = func(_ string, keys []string) {
-			if slices.Contains(keys, paths[0]) {
-				errs.IgnoreError(mem.Delete(t.Context(), paths[0]))
+			if slices.Contains(keys, canonicalGone) {
+				errs.IgnoreError(mem.Delete(t.Context(), canonicalGone))
 			}
 		}
 		parts, err := ds.ListPartitions(t.Context(), PartitionListOptions{})
@@ -1553,6 +1589,12 @@ func TestLatestScan(t *testing.T) {
 		if err := mem.Delete(t.Context(), "datasets/events/latest"); err != nil {
 			t.Fatal(err)
 		}
+		// Add a legacy partition manifest copy so pointer-less scan has two manifest.json copies.
+		legacyCopy := *newest.Manifest
+		legacyCopy.FormatVersion = "1.2.0"
+		legacyCopy.PublicationProtocol = ""
+		legacyCopy.PartitionIndex = ""
+		rewriteManifest(t, mem, "datasets/events/partitions/run_id=b/event_type=x/segments/"+string(newest.ID)+"/manifest.json", &legacyCopy)
 		var copies []string
 		for _, k := range storeKeys(t, mem) {
 			if strings.Contains(k, string(newest.ID)) && strings.HasSuffix(k, "manifest.json") {
@@ -1790,7 +1832,7 @@ func TestExpire_RereadsPartitionCopiesUnderARivalTombstone(t *testing.T) {
 	if !store.done {
 		t.Fatal("the reuse never happened")
 	}
-	unchanged := "datasets/events/partitions/run_id=a/event_type=x/segments/" + string(run.ID) + "/manifest.json"
+	unchanged := "datasets/events/partitions/run_id=a/event_type=x/segments/" + string(run.ID) + "/reference"
 	for _, p := range []string{store.canonical, unchanged, copyPath} {
 		kept, err := mem.Exists(t.Context(), p)
 		if err != nil {

@@ -83,6 +83,7 @@ Internal implementations.
 - `chaos/` — randomized concurrency harness with invariant checks, run on demand (`task chaos`, Chaos workflow)
 - `storepath/` — key, prefix, and range rules shared by every Store adapter
 - `history/` — snapshot-history core (snapshot chain, latest pointer, CAS commit loop) shared by every container
+- `partref/` — partition reference, index-completeness marker, and commit-abort fence codecs
 - `retry/` — CAS-conflict retry configuration and backoff shared by every container
 - `validate/` — argument and manifest validation errors shared by every package (owns the sentinels `lode` re-exports as `ErrInvalidArgument`, `ErrManifestInvalid`)
 

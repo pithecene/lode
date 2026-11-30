@@ -11,17 +11,19 @@ import (
 	"time"
 
 	"github.com/pithecene/lode/internal/errs"
-
 	"github.com/pithecene/lode/internal/history"
+	"github.com/pithecene/lode/internal/partref"
 )
 
 const (
-	blobFile = "blob"
-	dataFile = "data"
+	blobFile     = "blob"
+	dataFile     = "data"
+	maxCommitAge = 15 * time.Minute
 )
 
 type pendingSnapshot struct {
 	id         SnapshotID
+	startedAt  time.Time
 	metadata   Metadata
 	objects    []ObjectRef
 	partitions []string
@@ -35,7 +37,12 @@ func (d *writer) newPending(metadata any) (pendingSnapshot, error) {
 	if err != nil {
 		return pendingSnapshot{}, err
 	}
-	return pendingSnapshot{id: SnapshotID(history.NewID()), metadata: m, objects: []ObjectRef{}}, nil
+	return pendingSnapshot{
+		id:        SnapshotID(history.NewID()),
+		startedAt: time.Now(),
+		metadata:  m,
+		objects:   []ObjectRef{},
+	}, nil
 }
 
 func (p *pendingSnapshot) add(ref ObjectRef, partition string) {
@@ -45,9 +52,18 @@ func (p *pendingSnapshot) add(ref ObjectRef, partition string) {
 
 func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, error) {
 	slices.SortFunc(p.objects, func(a, b ObjectRef) int { return strings.Compare(a.Path, b.Path) })
+	if d.layout.supportsPartitions() {
+		if err := d.stagePartitionReferences(ctx, p); err != nil {
+			return nil, err
+		}
+	}
 
 	var manifest *Manifest
+	canonical := d.layout.manifestPath(d.id, p.id)
 	err := d.history.CommitLoop(ctx, &d.retry, func() error {
+		if err := d.checkCommitLive(ctx, p); err != nil {
+			return err
+		}
 		parent, expected, err := d.history.Resolve(ctx)
 		if err != nil {
 			return err
@@ -60,8 +76,13 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 				return err
 			}
 		}
+		if parent != "" && d.layout.supportsPartitions() {
+			if err := d.ensureIndexComplete(ctx); err != nil {
+				return err
+			}
+		}
 		manifest = d.manifest(p, parent)
-		return d.history.Advance(ctx, expected, p.id, manifest, d.manifestPaths(p.id, p.partitions))
+		return d.history.Advance(ctx, expected, p.id, manifest, []string{canonical})
 	})
 	if err != nil {
 		err = d.classifyConflict(ctx, err)
@@ -70,12 +91,35 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		}
 		return nil, err
 	}
+	if d.layout.supportsPartitions() && !d.indexComplete.Load() && manifest.PartitionIndex == PartitionIndexComplete {
+		if err := d.persistIndexComplete(ctx, p.id, manifest.CreatedAt, true); err != nil {
+			return nil, err
+		}
+		d.indexComplete.Store(true)
+	}
+	if manifest.PartitionIndex == PartitionIndexComplete {
+		d.rememberCompleteHead(p.id)
+	}
 	d.verifiedHead = p.id
 	return &Snapshot{ID: p.id, Manifest: manifest}, nil
 }
 
+func (d *writer) ensureIndexComplete(ctx context.Context) error {
+	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check must precede conditional restoration
+		return err
+	}
+	if d.indexComplete.Load() || d.completeHead == nil {
+		return nil
+	}
+	err := d.persistIndexComplete(ctx, d.completeHead.SnapshotID, d.completeHead.CreatedAt, false)
+	if err == nil {
+		d.indexComplete.Store(true)
+	}
+	return err
+}
+
 func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) error {
-	if err := d.verifyPendingObjects(ctx, parent, d.pendingManifest); err != nil { //nolint:errjoin // reason: CompletePending must not publish a manifest whose data objects are missing
+	if err := d.verifyPendingParent(ctx, parent); err != nil { //nolint:errjoin // reason: CompletePending must not publish an aborted or incomplete parent
 		return err
 	}
 	err := d.history.CompletePending(ctx, parent)
@@ -84,6 +128,17 @@ func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) e
 		d.pendingManifest = nil
 	}
 	return err
+}
+
+func (d *writer) verifyPendingParent(ctx context.Context, parent SnapshotID) error {
+	aborted, err := d.store.Exists(ctx, d.layout.abortedPath(d.id, parent))
+	if err != nil {
+		return fmt.Errorf("failed to check pending parent abort marker: %w", err)
+	}
+	if aborted {
+		return fmt.Errorf("lode: pending parent %s was aborted by sweep: %w", parent, ErrHeadUncommitted)
+	}
+	return d.verifyPendingObjects(ctx, parent, d.pendingManifest)
 }
 
 func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m *Manifest) error {
@@ -107,6 +162,80 @@ func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m 
 		}
 	}
 	return nil
+}
+
+func (d *writer) checkCommitLive(_ context.Context, p *pendingSnapshot) error {
+	if time.Since(p.startedAt) > maxCommitAge {
+		return fmt.Errorf("lode: commit %s exceeded maximum commit lifetime %s", p.id, maxCommitAge)
+	}
+	return nil
+}
+
+func (d *writer) persistIndexComplete(ctx context.Context, id SnapshotID, at time.Time, ownManifest bool) error {
+	data, err := partref.EncodeIndexComplete(string(d.id), PublicationProtocolIndexFirst, string(id), at)
+	if err != nil {
+		return err
+	}
+	markerPath := d.layout.indexCompletePath(d.id)
+	putErr := d.store.Put(ctx, markerPath, bytes.NewReader(data))
+	if putErr != nil && !errors.Is(putErr, ErrPathExists) {
+		return fmt.Errorf("failed to write index-complete marker: %w", putErr)
+	}
+	if fenceErr := d.history.CheckLive(ctx); errors.Is(fenceErr, ErrRemoved) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamCleanupTimeout)
+		defer cancel()
+		errs.IgnoreError(d.store.Delete(cleanupCtx, markerPath))
+		if ownManifest {
+			errs.IgnoreError(d.store.Delete(cleanupCtx, d.layout.manifestPath(d.id, id)))
+		}
+		return fenceErr
+	}
+	return nil
+}
+
+func (d *writer) stagePartitionReferences(ctx context.Context, p *pendingSnapshot) error {
+	seen := make(map[string]struct{}, len(p.partitions))
+	for _, pk := range p.partitions {
+		if pk == "" {
+			continue
+		}
+		if _, dup := seen[pk]; dup {
+			continue
+		}
+		seen[pk] = struct{}{}
+		if err := d.putPartitionReference(ctx, p.id, pk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *writer) putPartitionReference(ctx context.Context, id SnapshotID, partition string) error {
+	data, err := partref.EncodeReference(string(d.id), string(id), partition)
+	if err != nil {
+		return err
+	}
+	refPath := d.layout.referencePathInPartition(d.id, id, partition)
+	putErr := d.store.Put(ctx, refPath, bytes.NewReader(data))
+	if errors.Is(putErr, ErrPathExists) {
+		existing, readErr := d.readRawBytes(ctx, refPath)
+		if readErr == nil && bytes.Equal(existing, data) {
+			return nil
+		}
+	}
+	if putErr != nil {
+		return fmt.Errorf("failed to write partition reference: %w", putErr)
+	}
+	return nil
+}
+
+func (d *dataset) readRawBytes(ctx context.Context, path string) ([]byte, error) {
+	rc, err := d.store.Get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer closer(rc)()
+	return io.ReadAll(rc)
 }
 
 func (d *writer) classifyConflict(ctx context.Context, err error) error {
@@ -144,6 +273,9 @@ func (d *writer) manifest(p *pendingSnapshot, parent SnapshotID) *Manifest {
 		MaxTimestamp:     p.timestamps.max,
 	}
 	d.settings().record(m)
+	if d.layout.supportsPartitions() && (parent == "" || d.indexComplete.Load()) {
+		m.PartitionIndex = PartitionIndexComplete
+	}
 	return m
 }
 

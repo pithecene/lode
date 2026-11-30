@@ -211,7 +211,7 @@ func TestSweep_Settle(t *testing.T) {
 		putObject(t, mem, stray)
 
 		report := interruptExpireAndSweep(t, hs, ds, run.ID, func(p string) bool {
-			return strings.Contains(p, "partitions/") && strings.HasSuffix(p, "manifest.json")
+			return strings.Contains(p, "partitions/") && strings.HasSuffix(p, "/reference")
 		})
 		if !slices.Equal(report.Settled, []SnapshotID{run.ID}) {
 			t.Errorf("Settled = %v, want [%s]", report.Settled, run.ID)
@@ -462,24 +462,25 @@ func TestSweep_HeadResolution(t *testing.T) {
 		ds := newHiveRetention(t, mem)
 		writeRun(t, ds, "a", "x")
 		head := writeRun(t, ds, "b", "x")
-		// A pre-canonical head: only its partition copy, which the listing
+		// A pre-canonical head: only its legacy partition copy, which the listing
 		// omits along with its data, and a stray object of its in another
 		// partition.
-		var copies []string
-		for _, k := range storeKeys(t, mem) {
-			if strings.Contains(k, string(head.ID)) && strings.HasSuffix(k, "manifest.json") {
-				copies = append(copies, k)
-			}
-		}
+		legacyHead := *head.Manifest
+		legacyHead.FormatVersion = "1.2.0"
+		legacyHead.PublicationProtocol = ""
+		legacyHead.PartitionIndex = ""
+		legacyCopyPath := "datasets/events/partitions/run_id=b/event_type=x/segments/" + string(head.ID) + "/manifest.json"
+		rewriteManifest(t, mem, legacyCopyPath, &legacyHead)
+		lister.hidden = append(lister.hidden, legacyCopyPath)
 		for _, f := range head.Objects {
 			lister.hidden = append(lister.hidden, f.Path) // the stray alone is listed
 		}
-		for _, k := range copies {
-			if strings.Contains(k, "partitions/") {
-				lister.hidden = append(lister.hidden, k)
-				continue
-			}
-			if err := mem.Delete(t.Context(), k); err != nil {
+		for _, del := range []string{
+			"datasets/events/segments/" + string(head.ID) + "/manifest.json",
+			"datasets/events/partitions/run_id=b/event_type=x/segments/" + string(head.ID) + "/reference",
+			"datasets/events/index-complete.json",
+		} {
+			if err := mem.Delete(t.Context(), del); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -699,9 +700,9 @@ func TestSweep_RejectedTombstone(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // partitionManifest is where a Hive snapshot of newHiveRetention keeps its
-// manifest copy for one run and event type.
+// partition reference for one run and event type.
 func partitionManifest(id SnapshotID, run, eventType string) string {
-	return "datasets/events/partitions/run_id=" + run + "/event_type=" + eventType + "/segments/" + string(id) + "/manifest.json"
+	return "datasets/events/partitions/run_id=" + run + "/event_type=" + eventType + "/segments/" + string(id) + "/reference"
 }
 
 // unindexed commits a snapshot of run r1 across event types a and b, behind
@@ -753,10 +754,10 @@ func TestSweep_Reindex(t *testing.T) {
 		if !slices.Equal(report.Reindexed, []SnapshotID{snap.ID}) {
 			t.Errorf("Reindexed = %v, want [%s]", report.Reindexed, snap.ID)
 		}
-		canonical := readObject(t, store, "datasets/events/segments/"+string(snap.ID)+"/manifest.json")
 		for _, p := range copies {
-			if got := readObject(t, store, p); got != canonical {
-				t.Errorf("copy %s differs from the canonical manifest", p)
+			got := readObject(t, store, p)
+			if !strings.Contains(got, `"schema_name":"lode-partition-ref"`) || !strings.Contains(got, string(snap.ID)) {
+				t.Errorf("reindexed reference %s = %q, want lode-partition-ref for %s", p, got, snap.ID)
 			}
 		}
 		partition, err := ParsePartitionPath("run_id=r1/event_type=b")
@@ -875,7 +876,8 @@ func TestSweep_ReindexExistingCopies(t *testing.T) {
 		fault := testutil.NewFaultStore(NewMemory())
 		ds := newHiveRetention(t, fault)
 		snap, copies := unindexed(t, fault, ds)
-		if err := fault.Put(t.Context(), copies[0], strings.NewReader(readObject(t, fault, "datasets/events/segments/"+string(snap.ID)+"/manifest.json"))); err != nil {
+		refJSON := `{"schema_name":"lode-partition-ref","format_version":"1.0.0","dataset_id":"events","snapshot_id":"` + string(snap.ID) + `","partition":"run_id=r1/event_type=a"}`
+		if err := fault.Put(t.Context(), copies[0], strings.NewReader(refJSON)); err != nil {
 			t.Fatal(err)
 		}
 		fault.Reset()

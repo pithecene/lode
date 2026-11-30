@@ -1,6 +1,7 @@
 package lode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
+	"github.com/pithecene/lode/internal/partref"
 	"github.com/pithecene/lode/internal/validate"
 )
 
@@ -53,7 +56,9 @@ type sweepInventory struct {
 	tombstones        []tombstone // valid tombstones, oldest first
 	invalidTombstones []string
 	manifests         map[SnapshotID][]string // every manifest key, by snapshot
+	references        map[SnapshotID][]string // every partition reference key, by snapshot
 	objects           []snapshotKeys          // every data object key, by snapshot
+	refOnly           []snapshotKeys          // snapshots with references and no listed data objects
 	dataOf            map[SnapshotID][]string // the same keys, looked up by snapshot
 	guard             headGuardian            // what the pointer says this run must not remove
 }
@@ -73,10 +78,20 @@ func (d *dataset) sweepInventory(ctx context.Context) (sweepInventory, error) {
 	for _, g := range groupBySnapshot(keys, d.objectsOfKind(manifestLeaf, all)) {
 		inv.manifests[g.id] = g.paths
 	}
+	refGroups := groupBySnapshot(keys, d.objectsOfKind(referenceLeaf, all))
+	inv.references = make(map[SnapshotID][]string, len(refGroups))
+	for _, g := range refGroups {
+		inv.references[g.id] = g.paths
+	}
 	inv.objects = groupBySnapshot(keys, d.objectsOfKind(dataLeaf, all))
 	inv.dataOf = make(map[SnapshotID][]string, len(inv.objects))
 	for _, g := range inv.objects {
 		inv.dataOf[g.id] = g.paths
+	}
+	for _, g := range refGroups {
+		if _, hasData := inv.dataOf[g.id]; !hasData {
+			inv.refOnly = append(inv.refOnly, g)
+		}
 	}
 	inv.guard, err = d.sweepGuard(ctx, inv)
 	return inv, err
@@ -204,7 +219,9 @@ func (r sweepRun) settleOne(ctx context.Context, t tombstone, report *SweepRepor
 		r.settled[id] = t
 		return nil
 	}
-	paths := r.ds.allManifestPaths(id, r.inv.manifests[id], append(slices.Clone(t.Objects), refsTo(r.inv.dataOf[id])...))
+	inventoryRefs := append(slices.Clone(t.Objects), refsTo(r.inv.dataOf[id])...)
+	paths := r.ds.allManifestPaths(id, r.inv.manifests[id], inventoryRefs)
+	refPaths := r.ds.allReferencePaths(id, r.inv.references[id], inventoryRefs)
 	copies, err := r.ds.loadCopies(ctx, id, paths, nil)
 	if err != nil {
 		return err
@@ -218,23 +235,42 @@ func (r sweepRun) settleOne(ctx context.Context, t tombstone, report *SweepRepor
 		r.held[id] = struct{}{}
 		return nil
 	}
-	if len(copies) > 0 && !r.dryRun {
-		if err := deleteObjects(ctx, r.ds.store, paths); err != nil {
+	hasRefs, err := r.ds.anyPresent(ctx, refPaths)
+	if err != nil {
+		return err
+	}
+	removedIndex := len(copies) > 0 || hasRefs
+	if removedIndex && !r.dryRun {
+		if err := deleteObjects(ctx, r.ds.store, slices.Concat(paths, refPaths)); err != nil {
 			return err
 		}
 	}
 	r.settled[id], r.cleared[id] = t, struct{}{}
-	if len(copies) > 0 {
+	if removedIndex {
 		report.Settled = append(report.Settled, id)
 	}
 	return nil
 }
 
-// nothingLeft reports whether the listing showed neither a manifest nor a
-// data object of the snapshot.
+// nothingLeft reports whether the listing showed neither a manifest, a
+// partition reference, nor a data object of the snapshot.
 func (r sweepRun) nothingLeft(id SnapshotID) bool {
 	_, manifests := r.inv.manifests[id]
-	return !manifests && len(r.inv.dataOf[id]) == 0
+	_, refs := r.inv.references[id]
+	return !manifests && !refs && len(r.inv.dataOf[id]) == 0
+}
+
+func (d *dataset) anyPresent(ctx context.Context, paths []string) (bool, error) {
+	for _, p := range paths {
+		ok, err := d.store.Exists(ctx, p)
+		if err != nil {
+			return false, fmt.Errorf("failed to check %s: %w", p, err)
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // refsTo wraps object paths as ObjectRefs, from which manifest paths derive.
@@ -324,12 +360,31 @@ func (r sweepRun) reclaim(ctx context.Context, report *SweepReport) error {
 		if !act.reclaim {
 			continue
 		}
+		for _, refPath := range r.inv.references[g.id] {
+			if err := r.delete(ctx, refPath); err != nil {
+				return err
+			}
+		}
 		sizes := recordedSizes(r.settled[g.id])
 		for _, p := range g.paths {
 			if err := r.delete(ctx, p); err != nil {
 				return err
 			}
 			report.count(p, sizes, act.orphan)
+		}
+	}
+	for _, g := range r.inv.refOnly {
+		act, err := r.actionFor(ctx, g)
+		if err != nil {
+			return err
+		}
+		if !act.reclaim {
+			continue
+		}
+		for _, refPath := range g.paths {
+			if err := r.delete(ctx, refPath); err != nil {
+				return err
+			}
 		}
 	}
 	return r.reclaimUnlisted(ctx)
@@ -370,11 +425,123 @@ func (r sweepRun) actionFor(ctx context.Context, g snapshotKeys) (objectAction, 
 	if !act.orphan {
 		return act, nil
 	}
-	live, err := r.ds.anyManifest(ctx, g.id, r.ds.allManifestPaths(g.id, nil, refsTo(g.paths)))
+	derived := r.ds.allManifestPaths(g.id, nil, refsTo(g.paths))
+	live, err := r.ds.anyManifest(ctx, g.id, derived)
 	if err != nil || live {
 		return objectAction{}, err
 	}
+	if history.IsGeneratedID(g.id) {
+		keep, fenceErr := r.fenceOrphanCommit(ctx, g.id, derived)
+		if fenceErr != nil || keep {
+			return objectAction{}, fenceErr
+		}
+	}
 	return act, nil
+}
+
+const orphanStagedHold = maxCommitAge + 5*time.Minute
+
+func (r sweepRun) writeAbortFence(ctx context.Context, id SnapshotID, abortPath string) error {
+	if r.dryRun {
+		return nil
+	}
+	data, err := partref.EncodeAbortedCommit(string(r.ds.id), string(id), time.Now())
+	if err != nil { //nolint:errjoin // reason: Put requires encoded abort-fence bytes
+		return err
+	}
+	if putErr := r.ds.store.Put(ctx, abortPath, bytes.NewReader(data)); putErr != nil && !errors.Is(putErr, ErrPathExists) {
+		return fmt.Errorf("failed to write abort fence %s: %w", abortPath, putErr)
+	}
+	return nil
+}
+
+// fenceOrphanCommit writes aborted/<id>.json before deleting any object of an
+// uncommitted snapshot past grace, then checks staged and canonical manifests
+// so Dekker store-buffer ordering guarantees no live writer can advance latest
+// or publish a manifest after its objects are reclaimed, regardless of Grace.
+func (r sweepRun) fenceOrphanCommit(ctx context.Context, id SnapshotID, derived []string) (keep bool, err error) {
+	abortPath := r.ds.layout.abortedPath(r.ds.id, id)
+	if err := r.writeAbortFence(ctx, id, abortPath); err != nil {
+		return false, err
+	}
+	staged, sErr := r.ds.history.PeekStaged(ctx, id)
+	switch {
+	case sErr == nil:
+		return r.reconcileStagedOrphan(ctx, id, abortPath, staged, derived)
+	case !errors.Is(sErr, ErrNotFound):
+		return true, sErr
+	case r.dryRun:
+		return false, nil
+	}
+	live, err := r.ds.anyManifest(ctx, id, derived)
+	if err != nil {
+		return true, err
+	}
+	if live {
+		return r.spareOrphanFence(ctx, abortPath)
+	}
+	return false, nil
+}
+
+func (r sweepRun) spareOrphanFence(ctx context.Context, abortPath string) (bool, error) {
+	if !r.dryRun {
+		errs.IgnoreError(r.ds.store.Delete(ctx, abortPath))
+	}
+	return true, nil
+}
+
+func (r sweepRun) reconcileStagedOrphan(
+	ctx context.Context,
+	id SnapshotID,
+	abortPath string,
+	staged *history.Snapshot[SnapshotID, Manifest],
+	derived []string,
+) (bool, error) {
+	if !staged.Pending {
+		return r.spareOrphanFence(ctx, abortPath)
+	}
+	head, pErr := r.ds.history.ReadPointer(ctx)
+	var currentHead SnapshotID
+	switch {
+	case pErr == nil:
+		currentHead = head
+	case !errors.Is(pErr, ErrNotFound):
+		return true, pErr
+	}
+	if currentHead == id {
+		return r.spareOrphanFence(ctx, abortPath)
+	}
+	live, mErr := r.ds.anyManifest(ctx, id, derived)
+	if mErr != nil {
+		return true, mErr
+	}
+	if live {
+		return r.spareOrphanFence(ctx, abortPath)
+	}
+	if currentHead == staged.Manifest.ParentSnapshotID {
+		if began, ok := history.Instant(id); !ok || time.Since(began) < orphanStagedHold {
+			return r.spareOrphanFence(ctx, abortPath)
+		}
+	}
+	if !r.dryRun {
+		r.ds.deleteOrphanStaged(ctx, id)
+	}
+	return false, nil
+}
+
+func (d *dataset) deleteOrphanStaged(ctx context.Context, id SnapshotID) {
+	count := 0
+	for i := range 1024 {
+		ok, err := d.store.Exists(ctx, d.layout.stagedAttemptPath(d.id, id, i))
+		if err != nil || !ok {
+			break
+		}
+		count = i + 1
+	}
+	for i := count - 1; i >= 0; i-- {
+		errs.IgnoreError(d.store.Delete(ctx, d.layout.stagedAttemptPath(d.id, id, i)))
+	}
+	errs.IgnoreError(d.store.Delete(ctx, d.layout.stagedManifestPath(d.id, id)))
 }
 
 func (r sweepRun) delete(ctx context.Context, p string) error {

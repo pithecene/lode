@@ -117,10 +117,10 @@ figures in the other sections were measured with Go 1.25.
 
 | Gate | Allocations | Bytes |
 |------|------------:|------:|
-| Write of three records | 66 | 6,976 |
+| Write of three records | 66 | 7,232 |
 | Read of three records | 67 | 10,368 |
-| Blob StreamWrite of one kibibyte | 43 | 8,000 |
-| Record StreamWrite of three records | 78 | 7,936 |
+| Blob StreamWrite of one kibibyte | 43 | 8,256 |
+| Record StreamWrite of three records | 78 | 8,192 |
 | JSONL Decode of three records | 33 | 5,504 |
 | Volume ReadAt within one of ten blocks | 41 | 10,816 |
 | Volume Commit of one block onto a small volume | 135 | 252,032 |

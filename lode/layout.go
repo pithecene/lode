@@ -12,15 +12,18 @@ import (
 // placement uses lode.Prefixed; WithFlatPaths omits datasetsDir and, on
 // unpartitioned layouts, snapshotsDir.
 const (
-	latestFile    = "latest"
-	datasetsDir   = "datasets"
-	snapshotsDir  = "snapshots"
-	partitionsDir = "partitions"
-	segmentsDir   = "segments"
-	manifestFile  = "manifest.json"
-	dataDir       = "data"
-	expiredDir    = "expired"
-	stagedDir     = "staged"
+	latestFile        = "latest"
+	datasetsDir       = "datasets"
+	snapshotsDir      = "snapshots"
+	partitionsDir     = "partitions"
+	segmentsDir       = "segments"
+	manifestFile      = "manifest.json"
+	referenceFile     = "reference"
+	indexCompleteFile = "index-complete.json"
+	dataDir           = "data"
+	expiredDir        = "expired"
+	stagedDir         = "staged"
+	abortedDir        = "aborted"
 )
 
 // defaultLegacyPaths returns the 1.1.0 paths object corresponding to flat,
@@ -75,6 +78,7 @@ type pathKind int
 const (
 	otherPath pathKind = iota
 	manifestLeaf
+	referenceLeaf
 	dataLeaf
 )
 
@@ -160,30 +164,10 @@ func (g pathGrammar) parse(p string) (sp snapshotPath, ok bool) {
 	sp.dataset = DatasetID(ds)
 
 	if g.partitioned && hasMore {
-		if first, tail, found := strings.Cut(rem, "/"); first == partitionsDir {
-			if !found {
-				return sp, false
-			}
-			partRem, partMore := tail, true
-			partLen := 0
-			matchedSnapshotDir := false
-			for partMore {
-				seg, nextTail, nextFound := strings.Cut(partRem, "/")
-				if seg == g.snapshotDir {
-					if partLen == 0 {
-						return sp, false
-					}
-					sp.partition = tail[:partLen-1]
-					rem, hasMore = partRem, true
-					matchedSnapshotDir = true
-					break
-				}
-				partLen += len(seg) + 1
-				partRem, partMore = nextTail, nextFound
-			}
-			if !matchedSnapshotDir {
-				return sp, false
-			}
+		var valid bool
+		sp.partition, rem, valid = g.parsePartitionSegment(rem)
+		if !valid {
+			return sp, false
 		}
 	}
 	if g.snapshotDir != "" && !expect(g.snapshotDir) {
@@ -203,6 +187,10 @@ func (g pathGrammar) parse(p string) (sp snapshotPath, ok bool) {
 		sp.kind = manifestLeaf
 		return sp, true
 	}
+	if !hasMore && g.partitioned && sp.partition != "" && leaf == referenceFile {
+		sp.kind = referenceLeaf
+		return sp, true
+	}
 	if hasMore && leaf == dataDir {
 		file, ok := next()
 		if ok && !hasMore && file != "" {
@@ -211,6 +199,30 @@ func (g pathGrammar) parse(p string) (sp snapshotPath, ok bool) {
 		}
 	}
 	return sp, false
+}
+
+func (g pathGrammar) parsePartitionSegment(rem string) (partition, rest string, ok bool) {
+	first, tail, found := strings.Cut(rem, "/")
+	if first != partitionsDir {
+		return "", rem, true
+	}
+	if !found {
+		return "", "", false
+	}
+	partRem, partMore := tail, true
+	partLen := 0
+	for partMore {
+		seg, nextTail, nextFound := strings.Cut(partRem, "/")
+		if seg == g.snapshotDir {
+			if partLen == 0 {
+				return "", "", false
+			}
+			return tail[:partLen-1], partRem, true
+		}
+		partLen += len(seg) + 1
+		partRem, partMore = nextTail, nextFound
+	}
+	return "", "", false
 }
 
 // -----------------------------------------------------------------------------
@@ -237,11 +249,15 @@ func (l *pathLayout) snapshotsPrefix(dataset DatasetID) string {
 	return l.grammar.snapshotDirFor(dataset, "") + "/"
 }
 
+func (l *pathLayout) canonicalSnapshotsPrefix(dataset DatasetID) string {
+	return l.grammar.snapshotDirFor(dataset, "") + "/"
+}
+
 func (l *pathLayout) snapshotsPrefixForPartition(dataset DatasetID, partition string) string {
 	if partition == "" || !l.grammar.partitioned {
 		return l.snapshotsPrefix(dataset)
 	}
-	if len(l.part.keys) > 0 && strings.Count(partition, "/")+1 < len(l.part.keys) {
+	if len(l.part.keys) == 0 || strings.Count(partition, "/")+1 < len(l.part.keys) {
 		return l.partitionsPrefix(dataset, partition+"/")
 	}
 	return l.grammar.snapshotDirFor(dataset, partition) + "/"
@@ -260,6 +276,22 @@ func (l *pathLayout) manifestPath(dataset DatasetID, snapshot SnapshotID) string
 
 func (l *pathLayout) manifestPathInPartition(dataset DatasetID, snapshot SnapshotID, partition string) string {
 	return l.grammar.objectPath(dataset, partition, snapshot, "", manifestFile)
+}
+
+func (l *pathLayout) referencePathInPartition(dataset DatasetID, snapshot SnapshotID, partition string) string {
+	return l.grammar.objectPath(dataset, partition, snapshot, "", referenceFile)
+}
+
+func (l *pathLayout) indexCompletePath(dataset DatasetID) string {
+	return join(l.grammar.datasetDir(dataset), indexCompleteFile)
+}
+
+func (l *pathLayout) abortedPath(dataset DatasetID, snapshot SnapshotID) string {
+	return join(l.grammar.datasetDir(dataset), abortedDir, string(snapshot)+".json")
+}
+
+func (l *pathLayout) abortedPrefix(dataset DatasetID) string {
+	return join(l.grammar.datasetDir(dataset), abortedDir) + "/"
 }
 
 func (l *pathLayout) dataFilePath(dataset DatasetID, snapshot SnapshotID, partition, filename string) string {
@@ -304,10 +336,15 @@ func (l *pathLayout) ownsObject(dataset DatasetID, p string) bool {
 		return true
 	}
 	pointer := l.latestPointerPath(dataset)
+	indexComp := l.indexCompletePath(dataset)
 	stagedPrefix := join(l.grammar.datasetDir(dataset), stagedDir) + "/"
+	abortedPref := l.abortedPrefix(dataset)
 	return p == pointer || p == pointer+".lock" ||
+		p == indexComp || p == indexComp+".lock" ||
 		snapshotLeaf(p, stagedPrefix, ".json") ||
 		stagedAttemptLeaf(p, stagedPrefix) ||
+		snapshotLeaf(p, abortedPref, ".json") ||
+		snapshotLeaf(p, abortedPref, ".json.lock") ||
 		snapshotLeaf(p, l.tombstonesPrefix(dataset), "") ||
 		snapshotLeaf(p, l.tombstonesPrefix(dataset), ".lock")
 }

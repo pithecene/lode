@@ -119,8 +119,8 @@ func TestWrite_ManifestRecordsSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := readManifest(t, store, "datasets/events/segments/"+string(snap.ID)+"/manifest.json")
-	if m.FormatVersion != "1.2.0" || m.CodecDescription != codec.Describe() || !slices.Equal(m.PartitionKeys, []string{"day"}) || m.Flat {
-		t.Errorf("manifest = %+v, want format 1.2.0, flat=false, codec description and keys", m)
+	if m.FormatVersion != "1.3.0" || m.PublicationProtocol != PublicationProtocolIndexFirst || m.PartitionIndex != PartitionIndexComplete || m.CodecDescription != codec.Describe() || !slices.Equal(m.PartitionKeys, []string{"day"}) || m.Flat {
+		t.Errorf("manifest = %+v, want format 1.3.0, index-first-v1, complete index, flat=false, codec description and keys", m)
 	}
 
 	flatStore := NewMemory()
@@ -415,11 +415,18 @@ func TestWrite_SettingsCheckRacingAFirstCommit(t *testing.T) {
 func legacyHive(t *testing.T, store Store, snap *Snapshot) {
 	t.Helper()
 	for _, k := range storeKeys(t, store) {
+		if strings.HasSuffix(k, "/index-complete.json") {
+			if err := store.Delete(t.Context(), k); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if !strings.HasSuffix(k, string(snap.ID)+"/manifest.json") {
 			continue
 		}
 		m := readManifest(t, store, k)
 		m.FormatVersion, m.PartitionKeys, m.Flat, m.CodecDescription = "1.0.0", nil, false, ""
+		m.PublicationProtocol, m.PartitionIndex = "", ""
 		writeManifestAt(t, store, k, m)
 	}
 }
@@ -793,6 +800,7 @@ func TestWrite_LegacyParentCycleIsUnverifiable(t *testing.T) {
 	m := readManifest(t, store, p)
 	m.ParentSnapshotID = b.ID
 	m.FormatVersion, m.PartitionKeys, m.Flat = "1.0.0", nil, false
+	m.PublicationProtocol, m.PartitionIndex = "", ""
 	writeManifestAt(t, store, p, m)
 
 	_, err = tryWrite(t, store, jsonl, R(D{"day": "d"}), hive("day"))

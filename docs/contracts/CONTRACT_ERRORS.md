@@ -50,6 +50,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 |-------|--------|---------|
 | `lode.ErrDatasetsNotModeled` | `Root.ListDatasets`, `ReadRoot.ListDatasets` | Root was opened with `WithFlatPaths()`, which has no common `datasets/` directory |
 | `lode.ErrNotPartitioned` | `Manifests`, `ListPartitions`, `Expire` | Non-empty `PartitionPath`, `PartitionListOptions.Prefix`, or `ExpireRequest.Partition` supplied on an unpartitioned dataset |
+| `lode.ErrIndexIncomplete` | `Manifests` | Partition-filtered `Manifests` called with `RequireComplete: true` on a Hive dataset whose partition index is incomplete (see `IndexComplete`) |
 | `lode.ErrPartitioningNotSupported` | `Records.StreamWrite` | Single-pass streaming attempted on a partitioned dataset |
 
 ---
@@ -64,8 +65,10 @@ purpose so callers can handle them deterministically with `errors.Is` and
 #### Required Dataset Manifest Fields ([`CONTRACT_CORE.md`](CONTRACT_CORE.md))
 - `SchemaName == "lode-manifest"`, supported `FormatVersion` (`"1.0.0"`–`"1.3.0"`),
   valid `PublicationProtocol` (`""` for `1.0.0`–`1.2.0`; `"canonical-v1"` or
-  `"index-first-v1"` matching `Partitioner` in `1.3.0`), non-empty `DatasetID`,
-  `SnapshotID`, `Compressor`, and `Partitioner` (`"noop"` or `"hive"`)
+  `"index-first-v1"` matching `Partitioner` in `1.3.0`), valid `PartitionIndex`
+  (`""` for `1.0.0`–`1.2.0`; `""` or `"complete"` on `"hive"` in `1.3.0`),
+  non-empty `DatasetID`, `SnapshotID`, `Compressor`, and `Partitioner`
+  (`"noop"` or `"hive"`)
 - Non-zero `CreatedAt`, valid JSON-object `Metadata`, non-nil `Objects` slice
   (legacy `"files"` accepted when unmarshaling pre-`1.2.0` manifests), and
   non-negative `RowCount`
@@ -133,7 +136,8 @@ with a message naming the rejected argument.
   once the pending commit finishes (or after one commit creates a missing
   pointer on a pre-pointer dataset).
 - **Non-retryable**: `ErrInvalidArgument`, `ErrInvalidPath`, `ErrPathExists`,
-  `ErrDatasetsNotModeled`, `ErrNotPartitioned`,
+  `ErrDatasetsNotModeled`, `ErrNotPartitioned`, `ErrIndexIncomplete` (until
+  `maintain.MigrateIndexFirst` completes index migration),
   `ErrPartitioningNotSupported`, `ErrCodecNotStreamable`,
   `ErrSettingsMismatch`, `ErrSchemaViolation`, `ErrInvalidFormat`,
   `ErrManifestInvalid`, `ErrChecksumMismatch`, `ErrRemoved`,

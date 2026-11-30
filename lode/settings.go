@@ -32,12 +32,17 @@ type settings struct {
 }
 
 func (d *writer) settings() settings {
+	protocol := PublicationProtocolCanonical
+	if d.layout.supportsPartitions() {
+		protocol = PublicationProtocolIndexFirst
+	}
 	s := settings{
 		codec:            d.codec.name,
 		codecDescription: d.codec.description,
 		compressor:       d.writes.compressor.Name(),
 		partitioning:     d.layout.partitioning(),
 		flat:             d.layout.isFlat(),
+		protocol:         protocol,
 	}
 	if d.writes.checksum != nil {
 		s.checksum = d.writes.checksum.Name()
@@ -50,6 +55,7 @@ func (s settings) record(m *Manifest) {
 	m.Compressor, m.ChecksumAlgorithm = s.compressor, s.checksum
 	m.Partitioner, m.PartitionKeys = string(s.partitioning.name), slices.Clone(s.partitioning.keys)
 	m.Flat = s.flat
+	m.PublicationProtocol = s.protocol
 }
 
 func recordedSettings(m *Manifest, flat bool) (settings, error) {
@@ -202,12 +208,32 @@ func (d *writer) checkManifestSettings(ctx context.Context, headID SnapshotID, h
 	if !recorded.legacy {
 		d.verifiedHead = headID
 	}
+	if head.PartitionIndex == PartitionIndexComplete {
+		d.completeHead = head
+		if !fromStaged {
+			d.rememberCompleteHead(headID)
+		}
+	} else if d.layout.supportsPartitions() {
+		if err := d.rejectRegressedIndexHead(ctx, headID, head); err != nil {
+			return err
+		}
+	}
 	if fromStaged {
 		d.pendingHead = headID
 		d.pendingManifest = head
 	} else if d.pendingHead == headID {
 		d.pendingHead = ""
 		d.pendingManifest = nil
+	}
+	return nil
+}
+
+func (d *writer) rejectRegressedIndexHead(ctx context.Context, headID SnapshotID, head *Manifest) error {
+	if err := d.refreshIndexComplete(ctx); err != nil { //nolint:errjoin // reason: completeness marker check gates protocol regression detection
+		return err
+	}
+	if d.indexComplete.Load() {
+		return fmt.Errorf("lode: publication protocol regression: dataset %s has index-complete.json but head %s records format %s (partition_index=%q): %w", d.id, headID, head.FormatVersion, head.PartitionIndex, ErrSettingsMismatch)
 	}
 	return nil
 }
