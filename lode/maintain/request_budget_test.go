@@ -503,7 +503,6 @@ func TestMaintenanceRequestBudget(t *testing.T) {
 	t.Parallel()
 	for _, spec := range budgetSpecs {
 		t.Run(spec.String(), func(t *testing.T) {
-			t.Parallel()
 			fx := buildBudgetFixture(t, spec)
 			rowsBefore := readAllDatasetRows(t, fx.store, fx.layout)
 			r := runBudgetPhases(t, fx.store, 0, true)
