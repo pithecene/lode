@@ -70,6 +70,8 @@ Contracts are authoritative over code.
 Public API surface.
 
 - `api.go` — core public interfaces, types, and error sentinels
+- `inspect/` — read-only dataset inspection and verification (experimental; `V1_API_DECISIONS.md` D13)
+- `maintain/` — administrative format migration and head recovery (experimental; `V1_API_DECISIONS.md` D13)
 - `s3/` — S3-compatible storage adapter
 - `volume/` — Volume: sparse byte-range persistence (experimental; outside the v1.0 promise, `V1_API_DECISIONS.md` D9)
 
@@ -81,6 +83,8 @@ Internal implementations.
 
 - `testutil/` — internal test helpers, including the fault-injection store
 - `chaos/` — randomized concurrency harness with invariant checks, run on demand (`task chaos`, Chaos workflow)
+- `datasetlayout/` — deterministic dataset path grammar shared across `lode`, `lode/inspect`, and `lode/maintain`
+- `datasetscan/` — read-only dataset structural scanner shared across `lode/inspect` and `lode/maintain`
 - `storepath/` — key, prefix, and range rules shared by every Store adapter
 - `history/` — snapshot-history core (snapshot chain, latest pointer, CAS commit loop) shared by every container
 - `partref/` — partition reference, index-completeness marker, and commit-abort fence codecs

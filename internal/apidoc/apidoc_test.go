@@ -19,9 +19,11 @@ const root = "../.."
 // packages maps the name by which PUBLIC_API.md qualifies each public
 // package to its directory under the module root.
 var packages = map[string]string{
-	"lode":   "lode",
-	"s3":     "lode/s3",
-	"volume": "lode/volume",
+	"lode":     "lode",
+	"s3":       "lode/s3",
+	"volume":   "lode/volume",
+	"inspect":  "lode/inspect",
+	"maintain": "lode/maintain",
 }
 
 // unqualified names the package whose identifiers the document may also

@@ -16,9 +16,10 @@ Execution, scheduling, and query planning are outside its scope.
 ### Compatibility Scope
 
 The v1.0 compatibility commitment covers the packages `lode` and `lode/s3`.
-The package `lode/volume` is **experimental**, and the commitment omits that
-package until the package passes its own stability gate
-([`docs/plans/V1_API_DECISIONS.md`](docs/plans/V1_API_DECISIONS.md) D9 and
+The packages `lode/volume`, `lode/inspect`, and `lode/maintain` are
+**experimental**, and the commitment omits those packages until each passes its
+own stability gate
+([`docs/plans/V1_API_DECISIONS.md`](docs/plans/V1_API_DECISIONS.md) D9, D13 and
 [`docs/plans/V1_READINESS.md`](docs/plans/V1_READINESS.md) §4). The
 persisted-format commitment covers standard and flat layouts. Readers open
 format 1.0.0 and 1.1.0 datasets with the standard internal names in place.
@@ -276,6 +277,48 @@ The package `volume` defines its own `volume.Option` interface:
 
 *Contract reference: [`CONTRACT_VOLUME.md`](docs/contracts/CONTRACT_VOLUME.md)*
 
+### Inspection and Maintenance (Experimental, Packages `lode/inspect` and `lode/maintain`)
+
+> **Experimental.** Packages `github.com/pithecene/lode/lode/inspect` and
+> `github.com/pithecene/lode/lode/maintain` are excluded from the v1.0
+> compatibility commitment until they pass their stability gate
+> ([`docs/plans/V1_API_DECISIONS.md`](docs/plans/V1_API_DECISIONS.md) D13).
+
+`inspect.VerifyDataset(ctx, factory, id, opts...)` performs a read-only
+structural audit over any `lode.Factory[lode.ObjectStore]` (configured with
+`inspect.Option` such as `inspect.WithFlatPaths()` and
+`inspect.WithMaxConcurrency(n)`) and returns an `*inspect.DatasetReport`
+(`DatasetReport.Healthy() bool`):
+- `inspect.HeadState`: `inspect.HeadCommitted`, `inspect.HeadPendingRecoverable`,
+  `inspect.HeadPendingUnrecoverable`, and `inspect.HeadPointerless`.
+- Index and integrity details: `IndexComplete`, `IndexMarkerPresent`,
+  `FormatVersions`, `PublicationProtocols`, `CommittedSnapshots`,
+  `CanonicalManifests`, `PreCanonical`, `MissingReferences`
+  (`[]inspect.MissingReference`), `PendingStaged`, `Tombstones`,
+  `IncompleteExpiries`, `OrphanObjects`, and `Issues` (`[]inspect.Issue`).
+
+`maintain.MigrateIndexFirst(ctx, factory, id, opts...)` upgrades a pre-`1.3.0`
+dataset (`1.0.0`, `1.1.0`, or `1.2.0`) to format `1.3.0` publication semantics
+(`"index-first-v1"` on Hive layouts, `"canonical-v1"` on unpartitioned layouts)
+and returns a `*maintain.MigrationReport`. On Hive datasets it settles
+interrupted expiries, promotes pre-canonical partition manifests to canonical
+`segments/<id>/manifest.json` keys, backfills `lode-partition-ref@1.0.0`
+`reference` objects, rejects concurrent pre-`1.3.0` commits with
+`ErrSettingsMismatch`, commits an activation snapshot with
+`partition_index: "complete"`, and writes `index-complete.json`.
+
+`maintain.RecoverHead(ctx, factory, id, opts...)` repairs an uncommitted or
+missing dataset head pointer and returns a `*maintain.RecoveryReport` whose
+`Action` (`maintain.RecoveryAction`) is one of `maintain.RecoveryNone`,
+`maintain.RecoveryCompletedStaged`, `maintain.RecoveryCreatedPointer`, or
+`maintain.RecoveryRewoundAbandoned`.
+
+`maintain.Option` constructors: `maintain.WithFlatPaths()`,
+`maintain.WithDryRun()`, `maintain.WithMaxConcurrency(n)`,
+`maintain.WithCodecDescription(desc)`, `maintain.WithTargetHead(id)`,
+`maintain.WithRetry(n)`, `maintain.WithRetryBaseDelay(d)`,
+`maintain.WithRetryMaxDelay(d)`, and `maintain.WithRetryJitter(j)`.
+
 ---
 
 ## Configuration Options
@@ -300,8 +343,10 @@ constructor, so inapplicable options fail to compile.
 | `WithAnchor(id)` | `ViewOption` | View | Opens the view at snapshot `id` and retains its manifest (§Opening a Dataset or View) |
 
 Every `ComponentOption` satisfies both `DatasetOption` and `ViewOption`.
-`s3.Option` is reserved for S3 store options on `s3.New` and `s3.Bucket`, and
-`volume.Option` configures `volume.New` and `volume.Remove`.
+`s3.Option` is reserved for S3 store options on `s3.New` and `s3.Bucket`,
+`volume.Option` configures `volume.New` and `volume.Remove`, `inspect.Option`
+configures `inspect.VerifyDataset`, and `maintain.Option` configures
+`maintain.MigrateIndexFirst` and `maintain.RecoverHead`.
 
 *Contract reference: [`CONTRACT_WRITE_API.md`](docs/contracts/CONTRACT_WRITE_API.md), [`CONTRACT_READ_API.md`](docs/contracts/CONTRACT_READ_API.md)*
 
