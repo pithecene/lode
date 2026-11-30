@@ -1151,7 +1151,11 @@ func (h *History[ID, M]) publishManifests(ctx context.Context, id ID, expected s
 func (h *History[ID, M]) publishManifestObject(ctx context.Context, path string, data []byte) error {
 	err := h.store.Put(ctx, path, bytes.NewReader(data))
 	if err != nil && h.errs.PathExists != nil && errors.Is(err, h.errs.PathExists) {
-		if existing, readErr := h.readAll(ctx, path); readErr == nil && bytes.Equal(existing, data) {
+		existing, readErr := h.readAll(ctx, path)
+		if readErr != nil {
+			return readErr
+		}
+		if bytes.Equal(existing, data) {
 			return nil
 		}
 	}
