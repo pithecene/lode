@@ -415,22 +415,28 @@ func seedSelectiveBudgetFixture(t *testing.T, meter *callBudgetStore, layout Lay
 		t.Fatal(err)
 	}
 
+	targetIDs := writeTargetRunCommits(ctx, t, ds, "r-tail")
+	return ds, targetIDs
+}
+
+func writeTargetRunCommits(ctx context.Context, tb testing.TB, ds *Records[D], tailRun string) []SnapshotID {
+	tb.Helper()
 	var targetIDs []SnapshotID
 	for seq := range 5 {
 		snap, wErr := ds.Write(ctx, R(
 			D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-target", "seq": seq},
 		), nil)
 		if wErr != nil {
-			t.Fatal(wErr)
+			tb.Fatal(wErr)
 		}
 		targetIDs = append(targetIDs, snap.ID)
 	}
 	if _, err := ds.Write(ctx, R(
-		D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": "r-tail", "seq": 99},
+		D{"source": "web", "category": "events", "day": "2026-11-28", "run_id": tailRun, "seq": 99},
 	), nil); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	return ds, targetIDs
+	return targetIDs
 }
 
 func assertSelectiveTargetRead(t *testing.T, view *RecordView[D], meter *callBudgetStore) {

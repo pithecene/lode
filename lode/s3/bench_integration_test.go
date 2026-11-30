@@ -120,8 +120,8 @@ func writeAndRead(b *testing.B, ds *lode.Records[lode.D], i int) {
 	}
 }
 
-// countedRoot opens a root over a new bucket whose S3 requests are counted.
-func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*lode.Root, *requestCounter) {
+// countedStore opens a new bucket whose S3 requests are counted.
+func countedStore(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*Store, *requestCounter) {
 	b.Helper()
 	requests := &requestCounter{calls: map[string]int{}}
 	store := setupBenchBucket(b, func(ctx context.Context) (*s3.Client, error) {
@@ -133,6 +133,13 @@ func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, erro
 			o.APIOptions = append(o.APIOptions, requests.countOperation)
 		}), nil
 	})
+	return store, requests
+}
+
+// countedRoot opens a root over a new bucket whose S3 requests are counted.
+func countedRoot(b *testing.B, newClient func(context.Context) (*s3.Client, error)) (*lode.Root, *requestCounter) {
+	b.Helper()
+	store, requests := countedStore(b, newClient)
 	return lode.Open(lode.Use(store)), requests
 }
 
@@ -170,4 +177,58 @@ func (c *requestCounter) report(b *testing.B) {
 		b.ReportMetric(float64(n)/float64(b.N), op+"/op")
 	}
 	b.ReportMetric(float64(total)/float64(b.N), "requests/op")
+}
+
+// BenchmarkS3_HiveSelectiveRetrieval measures selective retrieval of a 5-commit
+// Hive partition against background commits on real S3-compatible services.
+func BenchmarkS3_HiveSelectiveRetrieval(b *testing.B) {
+	skipBenchIfNoS3(b)
+	layout := lode.Hive("day", "run_id")
+	targetPart, err := lode.ParsePartitionPath("day=2026-11-28/run_id=r-target")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, backend := range benchBackends {
+		b.Run(backend.name, func(b *testing.B) {
+			store, requests := countedStore(b, backend.newClient)
+			ds, err := lode.Open(lode.Use(store)).Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range 25 {
+				if _, wErr := ds.Write(b.Context(), lode.R(lode.D{"day": "2026-11-27", "run_id": fmt.Sprintf("r-bg-%02d", i), "seq": i}), nil); wErr != nil {
+					b.Fatal(wErr)
+				}
+			}
+			for i := range 5 {
+				if _, wErr := ds.Write(b.Context(), lode.R(lode.D{"day": "2026-11-28", "run_id": "r-target", "seq": i}), nil); wErr != nil {
+					b.Fatal(wErr)
+				}
+			}
+			requests.reset()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				view, vErr := lode.OpenReadOnly(lode.Use(store)).Records(b.Context(), "bench-hive", lode.JSONL[lode.D](), lode.WithLayout(layout))
+				if vErr != nil {
+					b.Fatal(vErr)
+				}
+				count := 0
+				for loaded, mErr := range view.Manifests(b.Context(), targetPart, lode.ManifestListOptions{Prefetch: 8, RequireComplete: true}) {
+					if mErr != nil {
+						b.Fatal(mErr)
+					}
+					if _, rErr := view.Read(b.Context(), loaded.Ref.ID); rErr != nil {
+						b.Fatal(rErr)
+					}
+					count++
+				}
+				if count != 5 {
+					b.Fatalf("count = %d, want 5", count)
+				}
+			}
+			b.StopTimer()
+			requests.report(b)
+		})
+	}
 }

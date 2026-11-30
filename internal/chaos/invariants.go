@@ -86,6 +86,7 @@ var datasetChecks = []check[*verifier]{
 	{"checksums-verified", (*verifier).checksumsVerified},
 	{"anchored-views-read", (*verifier).anchoredViewsRead},
 	{"listings-cover-history", (*verifier).listingsCover},
+	{"partition-index-complete", (*verifier).indexComplete},
 }
 
 // finalGrace is the grace period of the sweep after the run: no write is in
