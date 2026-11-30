@@ -24,6 +24,9 @@ func (d *writer) Sweep(ctx context.Context, req SweepRequest) (*SweepReport, err
 	}
 	inv, err := d.sweepInventory(ctx)
 	report.Unparseable = inv.invalidTombstones // examined before any later failure
+	if err == nil && !inv.guard.pending {
+		err = d.checkCommittedHeadSettings(ctx, inv.guard.named)
+	}
 	if err != nil {
 		return report, err
 	}
@@ -119,8 +122,9 @@ func (d *dataset) rejectedTombstoneIDs(keys []string) map[SnapshotID]struct{} {
 // unknown. Lode never tombstones a head, so it only keeps a misplaced object
 // under expired/ or a stray object under the head's prefix from removing it.
 type headGuardian struct {
-	named   SnapshotID // the snapshot the pointer names, "" with no pointer
-	pending bool       // it has no manifest: a commit is pending
+	named       SnapshotID // the snapshot the pointer names, "" with no pointer
+	pending     bool       // it has no manifest: a commit is pending
+	recoverable bool       // pending head has a staged manifest for CompletePending
 }
 
 // holdsTombstone reports whether a tombstoned snapshot must stay unsettled:
@@ -130,19 +134,13 @@ func (g headGuardian) holdsTombstone(id SnapshotID) bool {
 }
 
 // holdsObjects reports whether a snapshot's objects are kept whatever the
-// listing shows: those of the committed head are never orphans. A crashed
-// commit the pointer still names is not committed, so its data ages out.
+// listing shows: those of the committed head, or of a pending head whose
+// staged manifest allows CompletePending to complete it, are never orphans.
+// An unrecoverable crashed commit with no staged manifest ages out past grace.
 func (g headGuardian) holdsObjects(id SnapshotID) bool {
-	return !g.pending && g.named != "" && id == g.named
+	return g.named != "" && id == g.named && (!g.pending || g.recoverable)
 }
 
-// sweepGuard reads the pointer once (CONTRACT_RETENTION §Head Protection):
-//   - a pointer naming a committed snapshot guards that one;
-//   - a pointer naming a snapshot with no manifest means a commit is
-//     pending and the head is unknown, so no tombstoned snapshot is settled
-//     this run (orphans past grace still are);
-//   - with no pointer, a dataset showing a manifest or a tombstone is
-//     refused with ErrHeadUncommitted, and one showing neither has no head.
 func (d *dataset) sweepGuard(ctx context.Context, inv sweepInventory) (headGuardian, error) {
 	head, err := d.history.ReadPointer(ctx)
 	if errors.Is(err, ErrNotFound) {
@@ -157,7 +155,11 @@ func (d *dataset) sweepGuard(ctx context.Context, inv sweepInventory) (headGuard
 	// One pointer read decides: the value just read is the one confirmed.
 	err = d.history.ConfirmCommitted(ctx, head)
 	if errors.Is(err, ErrHeadUncommitted) {
-		return headGuardian{named: head, pending: true}, nil
+		_, sErr := d.history.PeekStaged(ctx, head)
+		if sErr != nil && !errors.Is(sErr, ErrNotFound) {
+			return headGuardian{}, fmt.Errorf("failed to inspect staged head: %w", sErr)
+		}
+		return headGuardian{named: head, pending: true, recoverable: sErr == nil}, nil
 	}
 	return headGuardian{named: head}, err
 }

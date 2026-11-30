@@ -241,6 +241,9 @@ func (l *pathLayout) snapshotsPrefixForPartition(dataset DatasetID, partition st
 	if partition == "" || !l.grammar.partitioned {
 		return l.snapshotsPrefix(dataset)
 	}
+	if len(l.part.keys) > 0 && strings.Count(partition, "/")+1 < len(l.part.keys) {
+		return l.partitionsPrefix(dataset, partition+"/")
+	}
 	return l.grammar.snapshotDirFor(dataset, partition) + "/"
 }
 
@@ -271,6 +274,27 @@ func (l *pathLayout) stagedManifestPath(dataset DatasetID, snapshot SnapshotID) 
 	return join(l.grammar.datasetDir(dataset), stagedDir, string(snapshot)+".json")
 }
 
+func (l *pathLayout) stagedAttemptPath(dataset DatasetID, snapshot SnapshotID, attempt int) string {
+	return join(l.grammar.datasetDir(dataset), stagedDir, string(snapshot), formatAttemptLeaf(attempt))
+}
+
+func formatAttemptLeaf(attempt int) string {
+	if attempt < 0 {
+		attempt = 0
+	}
+	var buf [11]byte // "000000.json"
+	v := attempt
+	for i := 5; i >= 0; i-- {
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	copy(buf[6:], ".json")
+	if v > 0 {
+		return strings.Repeat("9", 6) + "_" + formatAttemptLeaf(attempt%1000000)
+	}
+	return string(buf[:])
+}
+
 func (l *pathLayout) datasetPrefix(dataset DatasetID) string {
 	return l.grammar.datasetDir(dataset) + "/"
 }
@@ -283,8 +307,18 @@ func (l *pathLayout) ownsObject(dataset DatasetID, p string) bool {
 	stagedPrefix := join(l.grammar.datasetDir(dataset), stagedDir) + "/"
 	return p == pointer || p == pointer+".lock" ||
 		snapshotLeaf(p, stagedPrefix, ".json") ||
+		stagedAttemptLeaf(p, stagedPrefix) ||
 		snapshotLeaf(p, l.tombstonesPrefix(dataset), "") ||
 		snapshotLeaf(p, l.tombstonesPrefix(dataset), ".lock")
+}
+
+func stagedAttemptLeaf(p, stagedPrefix string) bool {
+	rest, ok := strings.CutPrefix(p, stagedPrefix)
+	if !ok {
+		return false
+	}
+	id, file, ok := strings.Cut(rest, "/")
+	return ok && !strings.Contains(file, "/") && strings.HasSuffix(file, ".json") && history.IsGeneratedID(SnapshotID(id))
 }
 
 func snapshotLeaf(p, prefix, suffix string) bool {

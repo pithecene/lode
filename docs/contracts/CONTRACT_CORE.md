@@ -94,8 +94,15 @@ pending commit whose writer terminates before persisting the manifest is
 *abandoned*. Because no persisted state distinguishes a pending commit from
 an abandoned one, Lode applies uniform rules:
 
-- When the pointer is missing or names a snapshot without a manifest,
-  `Latest` scans and selects the largest non-expired snapshot ID that has a
+- When the pointer names a snapshot without a canonical manifest, `Latest`
+  and view opens inspect that snapshot's staged manifest first (`O(1)`, without
+  scanning): if `ParentSnapshotID` is empty, the dataset holds only an
+  unresolved first commit and has no committed snapshots (`ErrNoSnapshots` on
+  `Latest`, `ErrNotFound` when opening a view); otherwise `Latest` loads the
+  referenced parent snapshot (traversing at most two pending hops before
+  returning `ErrHeadUncommitted`). Only when the pointer is missing, or when
+  neither a canonical nor a staged manifest exists for a pre-staging commit,
+  does `Latest` scan and select the largest non-expired snapshot ID that has a
   manifest. A writer handle's `Latest` creates a missing pointer from that
   scan result (`CompareAndSwap` with `expected == ""`) but MUST NOT replace
   an existing pointer, which would revert the head past a pending commit. A
@@ -104,21 +111,28 @@ an abandoned one, Lode applies uniform rules:
   store (`Put`, `Delete`, or `CompareAndSwap`) MUST return `ErrReadOnly`.
 - A new commit adopts the snapshot that the pointer names as its parent,
   whether or not that snapshot has a manifest, preserving a strictly linear
-  chain. Readers traversing `ParentSnapshotID` MUST treat a parent without a
-  manifest as the end of the explainable chain, just like an expired parent
-  ([`CONTRACT_RETENTION.md`](CONTRACT_RETENTION.md) §Lineage).
+  chain. When a dataset writer resolves a pending head from its staged
+  manifest, it MUST complete that pending parent (`CompletePending`: persisting
+  its canonical manifest byte-for-byte and deleting its staged copies) before
+  advancing `latest` to a child commit, bounding unresolved pending ancestry to
+  a single hop in steady state. Readers traversing `ParentSnapshotID` MUST
+  treat a parent without a manifest as the end of the explainable chain, just
+  like an expired parent ([`CONTRACT_RETENTION.md`](CONTRACT_RETENTION.md)
+  §Lineage).
 - A volume commit requires its parent's manifest to merge blocks. It
   therefore persists a staged copy of its own manifest at
   `volumes/<volume_id>/staged/<snapshot_id>.json` before advancing the
   pointer, and deletes the staged copy after persisting the canonical
   manifest ([`CONTRACT_VOLUME.md`](CONTRACT_VOLUME.md) §Error Semantics).
-- A dataset's first commit (one expecting an empty pointer) persists a staged
-  copy of its manifest at `<dataset dir>/staged/<snapshot_id>.json` before
-  advancing the pointer and deletes the staged copy after persisting the
-  canonical manifest, so concurrent writers can verify dataset settings while
-  the first commit is pending ([`CONTRACT_WRITE_API.md`](CONTRACT_WRITE_API.md)
-  §Settings). A writer that adopts a pending first commit MUST continue
-  staging its own commits until one of them persists a canonical manifest.
+- Every dataset commit persists an immutable staged copy of its manifest at
+  `<dataset dir>/staged/<snapshot_id>/<attempt>.json` (6-digit zero-padded
+  attempt index `000000.json`, `000001.json`, ...) before advancing the
+  pointer. Because a dataset retry retains its `SnapshotID` while updating
+  `ParentSnapshotID`, each retry writes the next sequential attempt key in
+  ascending order without overwriting prior attempts, and deletes all staged
+  attempt keys in descending order after persisting the canonical manifest (or
+  after exhausting non-uncertain conflict retries). Legacy first-commit staged
+  copies at `<dataset dir>/staged/<snapshot_id>.json` remain readable.
 - If a conditional write reports an error, the pointer or its persisted
   ancestry can confirm that the write took effect. The writer then publishes
   its original manifest and preserves the current head. It may retry the same
@@ -152,7 +166,9 @@ Manifests MUST be **self-describing** and **persisted**. Current writers emit
 schema `"lode-manifest"` at `format_version` `"1.2.0"`.
 
 Required fields:
-- `schema_name` and `format_version` (`"1.2.0"` on write)
+- `schema_name` (MUST equal `"lode-manifest"`, else `ErrManifestInvalid`) and
+  `format_version` (MUST be one of `"1.0.0"`, `"1.1.0"`, `"1.2.0"`, or
+  `"1.3.0"`, else `ErrManifestInvalid`)
 - `dataset_id` and `snapshot_id`
 - `created_at` (UTC commit timestamp)
 - `metadata` (an explicit JSON object; see §Metadata Rules)
@@ -161,9 +177,12 @@ Required fields:
 - `row_count` (non-negative total number of records, or `1` for a blob
   snapshot)
 - `compressor` (`"noop"`, `"gzip"`, `"zstd"`, or custom compressor name)
-- `partitioner` (`"noop"` or `"hive"`)
+- `partitioner` (MUST be `"noop"` or `"hive"`, else `ErrManifestInvalid`)
 
 Optional and conditional fields:
+- `publication_protocol` (MUST be empty in formats `"1.0.0"`–`"1.2.0"`, and in
+  format `"1.3.0"` MUST equal `"canonical-v1"` when `partitioner == "noop"` and
+  `"index-first-v1"` when `partitioner == "hive"`, else `ErrManifestInvalid`)
 - `parent_snapshot_id` (omitted on the first snapshot)
 - `min_timestamp` and `max_timestamp` (present when records implement
   `Timestamped`, omitted otherwise)

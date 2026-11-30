@@ -55,6 +55,11 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		if err := d.checkSettings(ctx, parent); err != nil {
 			return err
 		}
+		if parent != "" && d.pendingHead == parent {
+			if err := d.completePendingParent(ctx, parent); err != nil {
+				return err
+			}
+		}
 		manifest = d.manifest(p, parent)
 		return d.history.Advance(ctx, expected, p.id, manifest, d.manifestPaths(p.id, p.partitions))
 	})
@@ -65,22 +70,60 @@ func (d *writer) commit(ctx context.Context, p *pendingSnapshot) (*Snapshot, err
 		}
 		return nil, err
 	}
-	d.settled = true
+	d.verifiedHead = p.id
 	return &Snapshot{ID: p.id, Manifest: manifest}, nil
 }
 
-func (d *writer) classifyConflict(ctx context.Context, err error) error {
-	if d.settled || errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, ErrSnapshotConflict) {
+func (d *writer) completePendingParent(ctx context.Context, parent SnapshotID) error {
+	if err := d.verifyPendingObjects(ctx, parent, d.pendingManifest); err != nil { //nolint:errjoin // reason: CompletePending must not publish a manifest whose data objects are missing
 		return err
 	}
-	if d.history.Refresh(ctx) != nil {
+	err := d.history.CompletePending(ctx, parent)
+	if err == nil {
+		d.pendingHead = ""
+		d.pendingManifest = nil
+	}
+	return err
+}
+
+func (d *writer) verifyPendingObjects(ctx context.Context, parent SnapshotID, m *Manifest) error {
+	if m == nil || len(m.Objects) == 0 {
+		return nil
+	}
+	committed, err := d.store.Exists(ctx, d.layout.manifestPath(d.id, parent))
+	if err != nil {
+		return fmt.Errorf("failed to check pending parent manifest: %w", err)
+	}
+	if committed {
+		return nil
+	}
+	for _, obj := range m.Objects {
+		ok, err := d.store.Exists(ctx, obj.Path)
+		if err != nil {
+			return fmt.Errorf("failed to check pending parent object %s: %w", obj.Path, err)
+		}
+		if !ok {
+			return fmt.Errorf("lode: pending parent %s is missing data object %s: %w", parent, obj.Path, ErrHeadUncommitted)
+		}
+	}
+	return nil
+}
+
+func (d *writer) classifyConflict(ctx context.Context, err error) error {
+	if errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, ErrSnapshotConflict) {
+		return err
+	}
+	if refreshErr := d.history.Refresh(ctx); refreshErr != nil {
+		if errors.Is(refreshErr, ErrManifestInvalid) || errors.Is(refreshErr, ErrRemoved) {
+			return refreshErr
+		}
 		return err
 	}
 	parent, _, resolveErr := d.history.Resolve(ctx)
 	if resolveErr != nil || parent == "" {
 		return err
 	}
-	if mismatch := d.checkSettings(ctx, parent); errors.Is(mismatch, ErrSettingsMismatch) {
+	if mismatch := d.checkSettings(ctx, parent); errors.Is(mismatch, ErrSettingsMismatch) || errors.Is(mismatch, ErrManifestInvalid) {
 		return mismatch
 	}
 	return err

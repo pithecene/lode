@@ -109,6 +109,32 @@ type Stager[ID ~string] interface {
 	StagesCommit(expected string) bool
 }
 
+// AttemptStager is implemented by a Stager whose commits retain their snapshot
+// ID across CAS retries. Each attempt writes to a distinct immutable key at
+// StagedAttemptPath(id, attempt). Attempts are created in ascending order
+// (0, 1, ...) and removed in descending order (k, k-1, ..., 0), so existing
+// attempt objects always form a contiguous prefix starting at 0 and can be
+// probed without listing.
+type AttemptStager[ID ~string] interface {
+	Stager[ID]
+	StagedAttemptPath(id ID, attempt int) string
+}
+
+const (
+	maxPendingAncestors = 2
+	maxStagedAttempts   = 1024
+)
+
+type stagedCleanup[ID ~string] struct {
+	id       ID
+	attempts int
+	single   string
+}
+
+func (c stagedCleanup[ID]) empty() bool {
+	return c.attempts == 0 && c.single == ""
+}
+
 // Snapshot pairs a snapshot ID with its decoded manifest.
 type Snapshot[ID ~string, M any] struct {
 	ID       ID
@@ -120,14 +146,19 @@ type Snapshot[ID ~string, M any] struct {
 
 // History is one container's snapshot sequence and head pointer.
 type History[ID ~string, M any] struct {
-	noun  string // what the kind calls its manifest in errors ("manifest", "volume manifest")
-	store Store
-	kind  Kind[ID, M]
-	errs  Errors
-	// stager is the kind's Stager, nil when its commits stage nothing.
-	stager Stager[ID]
+	noun          string // what the kind calls its manifest in errors ("manifest", "volume manifest")
+	store         Store
+	kind          Kind[ID, M]
+	errs          Errors
+	stager        Stager[ID]
+	attemptStager AttemptStager[ID]
 	// pointerPath is the head pointer object, fixed at construction.
 	pointerPath string
+	attempt     int
+	inLoop      bool
+	stagedID    ID
+	stagedCount int
+	stagedWrote bool
 
 	// head is the snapshot this process last observed or committed as the
 	// head ("" = unknown); pointer is the pointer content that corresponds to
@@ -153,9 +184,10 @@ type History[ID ~string, M any] struct {
 // "volume manifest" after the protocol was shared.
 func New[ID ~string, M any](store Store, kind Kind[ID, M], pointerPath, noun string, errs Errors) History[ID, M] {
 	stager, _ := kind.(Stager[ID])
+	attemptStager, _ := kind.(AttemptStager[ID])
 	return History[ID, M]{
 		noun: noun, store: store, kind: kind, errs: errs,
-		stager: stager, pointerPath: pointerPath,
+		stager: stager, attemptStager: attemptStager, pointerPath: pointerPath,
 	}
 }
 
@@ -195,9 +227,8 @@ func (h *History[ID, M]) CompletePending(ctx context.Context, id ID) error {
 	if err != nil && !errors.Is(err, h.errs.NotFound) {
 		return err
 	}
-	staged := h.stager.StagedPath(id)
 	canonical := h.kind.ManifestPath(id)
-	mayHavePersisted, err := h.persistPending(ctx, id, staged, canonical)
+	cleanup, mayHavePersisted, err := h.persistPending(ctx, id, canonical)
 	var attempted []string
 	var putErr error
 	if mayHavePersisted {
@@ -205,9 +236,9 @@ func (h *History[ID, M]) CompletePending(ctx context.Context, id ID) error {
 		putErr = err
 	} else if err != nil {
 		// A failed load did not establish that the commit is complete.
-		staged = ""
+		cleanup = stagedCleanup[ID]{}
 	}
-	if fenceErr := h.reconcilePublication(ctx, "after completing a commit", putErr, staged, mayHavePersisted, attempted); fenceErr != nil {
+	if fenceErr := h.reconcilePublication(ctx, "after completing a commit", putErr, cleanup, mayHavePersisted, attempted); fenceErr != nil {
 		return fenceErr
 	}
 	if err != nil {
@@ -220,25 +251,75 @@ func (h *History[ID, M]) CompletePending(ctx context.Context, id ID) error {
 }
 
 // persistPending persists the canonical manifest of snapshot id from its
-// staged copy. It reports whether this call's Put may have stored it.
-// A missing staged copy means that a concurrent writer completed the commit,
-// whose manifest then exists, or that a removal deleted both copies.
-func (h *History[ID, M]) persistPending(ctx context.Context, id ID, staged, canonical string) (bool, error) {
-	data, err := h.readAll(ctx, staged)
+// staged copy. It reports the staged copies to remove on completion and whether
+// this call's Put may have stored the canonical manifest.
+func (h *History[ID, M]) persistPending(ctx context.Context, id ID, canonical string) (stagedCleanup[ID], bool, error) {
+	data, cleanup, committed, err := h.readStagedBytes(ctx, id)
 	switch {
 	case errors.Is(err, h.errs.NotFound):
 		if _, err := h.Snapshot(ctx, id); err != nil {
-			return false, fmt.Errorf("failed to load %s: %w", h.noun, err)
+			return stagedCleanup[ID]{}, false, fmt.Errorf("failed to load %s: %w", h.noun, err)
 		}
-		return false, nil
+		return stagedCleanup[ID]{}, false, nil
 	case err != nil:
-		return false, fmt.Errorf("failed to load staged %s: %w", h.noun, err)
+		return stagedCleanup[ID]{}, false, fmt.Errorf("failed to load staged %s: %w", h.noun, err)
+	case committed:
+		return cleanup, false, nil
 	}
 	mayHavePersisted, err := h.putManifest(ctx, canonical, data)
 	if err != nil {
-		return mayHavePersisted, manifestUncertain{fmt.Errorf("failed to write %s: %w", h.noun, err)}
+		return cleanup, mayHavePersisted, manifestUncertain{fmt.Errorf("failed to write %s: %w", h.noun, err)}
 	}
-	return mayHavePersisted, nil
+	return cleanup, mayHavePersisted, nil
+}
+
+func (h *History[ID, M]) readStagedBytes(ctx context.Context, id ID) ([]byte, stagedCleanup[ID], bool, error) {
+	if h.attemptStager != nil {
+		data, count, committed, err := h.readAttemptStagedBytes(ctx, id)
+		if !errors.Is(err, h.errs.NotFound) {
+			return data, stagedCleanup[ID]{id: id, attempts: count}, committed, err
+		}
+	}
+	legacy := h.stager.StagedPath(id)
+	data, err := h.readAll(ctx, legacy)
+	if err != nil {
+		return nil, stagedCleanup[ID]{}, false, err
+	}
+	if _, decErr := h.kind.Decode(id, bytes.NewReader(data)); decErr != nil {
+		return nil, stagedCleanup[ID]{}, false, decErr
+	}
+	return data, stagedCleanup[ID]{single: legacy}, false, nil
+}
+
+func (h *History[ID, M]) readAttemptStagedBytes(ctx context.Context, id ID) ([]byte, int, bool, error) {
+	var latest []byte
+	count := 0
+	for i := range maxStagedAttempts + 1 {
+		data, readErr := h.readAll(ctx, h.attemptStager.StagedAttemptPath(id, i))
+		if errors.Is(readErr, h.errs.NotFound) {
+			break
+		}
+		if readErr != nil {
+			return nil, 0, false, readErr
+		}
+		if _, decErr := h.kind.Decode(id, bytes.NewReader(data)); decErr != nil {
+			return nil, 0, false, decErr
+		}
+		if i == maxStagedAttempts {
+			return nil, 0, false, fmt.Errorf("lode: staged %s %s exceeds maximum attempt limit (%d)", h.noun, id, maxStagedAttempts)
+		}
+		latest = data
+		count = i + 1
+	}
+	if count == 0 {
+		return nil, 0, false, h.errs.NotFound
+	}
+	if _, cErr := h.Snapshot(ctx, id); cErr == nil {
+		return nil, count, true, nil
+	} else if !errors.Is(cErr, h.errs.NotFound) {
+		return nil, 0, false, cErr
+	}
+	return latest, count, false, nil
 }
 
 // CheckLive reads the removal fence. A history without a pointer can still
@@ -712,6 +793,17 @@ func (h *History[ID, M]) resolveHead(ctx context.Context) (s *Snapshot[ID, M], p
 		}
 		if !errors.Is(loadErr, h.errs.NotFound) {
 			err = fmt.Errorf("failed to load latest snapshot: %w", loadErr)
+		} else if resolved, ok, pendErr := h.resolvePendingHead(ctx, id); pendErr != nil || ok {
+			if pendErr != nil {
+				h.Forget()
+				return nil, false, pendErr
+			}
+			if resolved.ID == id {
+				h.remember(id, string(id))
+			} else {
+				h.Forget()
+			}
+			return resolved, false, nil
 		}
 	}
 	// The pointer confirms no loadable head, so the remembered head may be
@@ -726,6 +818,73 @@ func (h *History[ID, M]) resolveHead(ctx context.Context) (s *Snapshot[ID, M], p
 		return nil, false, err
 	}
 	return s, pointerMissing, nil
+}
+
+// HasCommitted reports whether the history contains at least one committed
+// snapshot without scanning the container when the pointer is present.
+func (h *History[ID, M]) HasCommitted(ctx context.Context) (bool, error) {
+	id, err := h.ReadPointer(ctx)
+	if err != nil && !errors.Is(err, h.errs.NotFound) {
+		return false, err
+	}
+	if err == nil && IsGeneratedID(id) {
+		ok, exErr := h.store.Exists(ctx, h.kind.ManifestPath(id))
+		if exErr != nil {
+			return false, fmt.Errorf("failed to resolve head: %w", exErr)
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	_, _, headErr := h.resolveHead(ctx)
+	if headErr == nil {
+		return true, nil
+	}
+	if errors.Is(headErr, h.errs.NoSnapshots) {
+		return false, nil
+	}
+	return false, headErr
+}
+
+func (h *History[ID, M]) resolvePendingHead(ctx context.Context, id ID) (*Snapshot[ID, M], bool, error) {
+	if h.stager == nil || !IsGeneratedID(id) {
+		return nil, false, nil
+	}
+	cur := id
+	for range maxPendingAncestors {
+		staged, err := h.PeekStaged(ctx, cur)
+		if err == nil {
+			if !staged.Pending {
+				return staged, true, nil
+			}
+			parent := h.kind.ParentID(staged.Manifest)
+			if parent == "" {
+				return nil, false, h.errs.NoSnapshots
+			}
+			committed, cErr := h.Snapshot(ctx, parent)
+			if cErr == nil {
+				return committed, true, nil
+			}
+			if !errors.Is(cErr, h.errs.NotFound) {
+				return nil, false, fmt.Errorf("failed to load latest snapshot: %w", cErr)
+			}
+			cur = parent
+			continue
+		}
+		if !errors.Is(err, h.errs.NotFound) {
+			return nil, false, fmt.Errorf("failed to load staged %s: %w", h.noun, err)
+		}
+		// Staged copy is absent: check whether the commit completed concurrently.
+		committed, cErr := h.Snapshot(ctx, cur)
+		if cErr == nil {
+			return committed, true, nil
+		}
+		if !errors.Is(cErr, h.errs.NotFound) {
+			return nil, false, fmt.Errorf("failed to load latest snapshot: %w", cErr)
+		}
+		return nil, false, nil
+	}
+	return nil, false, fmt.Errorf("lode: pending ancestry from %s exceeds %d hops: %w", id, maxPendingAncestors, h.errs.HeadUncommitted)
 }
 
 // createPointer creates a missing pointer naming head, the scan's result.
@@ -789,9 +948,8 @@ func (h *History[ID, M]) stagedParent(ctx context.Context, id ID, expected strin
 	if h.stager == nil {
 		return nil, "", h.unmerged(id)
 	}
-	staged, err := h.LoadAt(ctx, id, h.stager.StagedPath(id))
+	staged, err := h.PeekStaged(ctx, id)
 	if err == nil {
-		staged.Pending = true
 		return staged, expected, nil
 	}
 	if !errors.Is(err, h.errs.NotFound) {
@@ -886,17 +1044,24 @@ func (h *History[ID, M]) Advance(ctx context.Context, expected string, id ID, ma
 	if err != nil {
 		return fmt.Errorf("lode: failed to marshal %s: %w", h.noun, err)
 	}
-	staged := h.stagedPath(id, expected)
-	stagedWrote, err := h.stage(ctx, staged, data)
-	if err != nil {
-		return fmt.Errorf("failed to stage %s: %w", h.noun, err)
-	}
-	head, err := h.advancePointer(ctx, expected, id, staged, stagedWrote)
+	staged, cleanup, err := h.stagedTarget(id, expected)
 	if err != nil {
 		return err
 	}
+	stagedWrote, err := h.stage(ctx, id, staged, data)
+	if err != nil {
+		return fmt.Errorf("failed to stage %s: %w", h.noun, err)
+	}
+	cleanupStaged := stagedWrote || h.stagedWrote
+	head, err := h.advancePointer(ctx, expected, id, cleanup, cleanupStaged)
+	if err != nil {
+		return err
+	}
+	h.stagedID = ""
+	h.stagedCount = 0
+	h.stagedWrote = false
 	attempted, putErr := h.publishManifests(ctx, id, expected, data, paths)
-	if fenceErr := h.reconcilePublication(ctx, "after writing "+h.noun, putErr, staged, stagedWrote, paths[:attempted]); fenceErr != nil {
+	if fenceErr := h.reconcilePublication(ctx, "after writing "+h.noun, putErr, cleanup, cleanupStaged, paths[:attempted]); fenceErr != nil {
 		if errors.Is(fenceErr, h.errs.Removed) {
 			return fenceErr
 		}
@@ -917,7 +1082,7 @@ func (h *History[ID, M]) Advance(ctx context.Context, expected string, id ID, ma
 
 func (h *History[ID, M]) publishManifests(ctx context.Context, id ID, expected string, data []byte, paths []string) (int, error) {
 	for i, p := range paths {
-		if err := h.store.Put(ctx, p, bytes.NewReader(data)); err != nil {
+		if err := h.publishManifestObject(ctx, p, data); err != nil {
 			// The pointer now names id, so the remembered head and pointer
 			// are stale: the next Resolve consults storage and adopts id.
 			h.Forget()
@@ -931,10 +1096,24 @@ func (h *History[ID, M]) publishManifests(ctx context.Context, id ID, expected s
 	return len(paths), nil
 }
 
-// reconcilePublication checks the removal fence and removes the staged copy
+func (h *History[ID, M]) publishManifestObject(ctx context.Context, path string, data []byte) error {
+	err := h.store.Put(ctx, path, bytes.NewReader(data))
+	if err != nil && h.errs.PathExists != nil && errors.Is(err, h.errs.PathExists) {
+		existing, readErr := h.readAll(ctx, path)
+		if readErr != nil {
+			return readErr
+		}
+		if bytes.Equal(existing, data) {
+			return nil
+		}
+	}
+	return err
+}
+
+// reconcilePublication checks the removal fence and removes staged copies
 // after successful publication. Once observed, the permanent fence is enough
 // to authorize deleting any manifests that the attempt may have persisted.
-func (h *History[ID, M]) reconcilePublication(ctx context.Context, phase string, putErr error, staged string, cleanupStaged bool, attempted []string) error {
+func (h *History[ID, M]) reconcilePublication(ctx context.Context, phase string, putErr error, staged stagedCleanup[ID], cleanupStaged bool, attempted []string) error {
 	var fenceErr error
 	if putErr == nil && (ctx.Err() == nil || h.errs.Removed == nil) {
 		fenceErr = h.checkRemoval(ctx, phase)
@@ -958,21 +1137,29 @@ func (h *History[ID, M]) reconcilePublication(ctx context.Context, phase string,
 		return errors.Join(fenceErr, putErr, h.cleanupRemoved(cleanupCtx, staged, cleanupStaged, attempted))
 	}
 	if fenceErr == nil && putErr == nil {
-		h.unstage(cleanupCtx, staged)
+		h.deleteCleanup(cleanupCtx, staged)
 	}
 	return fenceErr
 }
 
-func (h *History[ID, M]) cleanupRemoved(ctx context.Context, staged string, stagedWrote bool, attempted []string) error {
+func (h *History[ID, M]) cleanupRemoved(ctx context.Context, staged stagedCleanup[ID], stagedWrote bool, attempted []string) error {
 	var errs []error
 	for _, p := range attempted {
 		if err := h.store.Delete(ctx, p); err != nil && !errors.Is(err, h.errs.NotFound) {
 			errs = append(errs, fmt.Errorf("failed to delete %s %s after removal: %w", h.noun, p, err))
 		}
 	}
-	if stagedWrote && staged != "" {
-		if err := h.store.Delete(ctx, staged); err != nil && !errors.Is(err, h.errs.NotFound) {
-			errs = append(errs, fmt.Errorf("failed to delete staged %s %s after removal: %w", h.noun, staged, err))
+	if stagedWrote {
+		for i := staged.attempts - 1; i >= 0; i-- {
+			s := h.attemptStager.StagedAttemptPath(staged.id, i)
+			if err := h.store.Delete(ctx, s); err != nil && !errors.Is(err, h.errs.NotFound) {
+				errs = append(errs, fmt.Errorf("failed to delete staged %s %s after removal: %w", h.noun, s, err))
+			}
+		}
+		if staged.single != "" {
+			if err := h.store.Delete(ctx, staged.single); err != nil && !errors.Is(err, h.errs.NotFound) {
+				errs = append(errs, fmt.Errorf("failed to delete staged %s %s after removal: %w", h.noun, staged.single, err))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -982,24 +1169,98 @@ func (h *History[ID, M]) cleanupRemoved(ctx context.Context, staged string, stag
 // history adopted, once a commit of it has persisted its canonical
 // manifest, which records what the copy recorded. The copy of the
 // commit's parent (expected) is removed too: a retry may parent on a
-// pending commit that this history never loaded. At most 2 Delete calls.
-// Best-effort: a copy that remains is never listed.
+// pending commit that this history never loaded. Best-effort: a copy that
+// remains is never listed as a snapshot.
 func (h *History[ID, M]) releaseAdopted(ctx context.Context, expected string) {
-	errs.IgnoreError(h.store.Delete(ctx, h.stager.StagedPath(h.adopted)))
+	h.deleteStagedOf(ctx, h.adopted)
 	if parent := ID(expected); IsGeneratedID(parent) && parent != h.adopted {
-		errs.IgnoreError(h.store.Delete(ctx, h.stager.StagedPath(parent)))
+		h.deleteStagedOf(ctx, parent)
 	}
 	h.adopted = ""
 }
 
-// stagedPath is the staged copy of snapshot id's manifest, "" when the kind
-// does not stage a commit that expects the given pointer content and this
-// history has adopted no pending commit (adopted).
-func (h *History[ID, M]) stagedPath(id ID, expected string) string {
-	if h.stager == nil || (h.adopted == "" && !h.stager.StagesCommit(expected)) {
-		return ""
+func (h *History[ID, M]) deleteStagedOf(ctx context.Context, id ID) {
+	if h.attemptStager != nil {
+		count := 0
+		for i := range maxStagedAttempts {
+			ok, err := h.store.Exists(ctx, h.attemptStager.StagedAttemptPath(id, i))
+			if err != nil || !ok {
+				break
+			}
+			count = i + 1
+		}
+		for i := count - 1; i >= 0; i-- {
+			h.unstage(ctx, h.attemptStager.StagedAttemptPath(id, i))
+		}
 	}
-	return h.stager.StagedPath(id)
+	errs.IgnoreError(h.store.Delete(ctx, h.stager.StagedPath(id)))
+}
+
+// stagedTarget is the staged copy path of snapshot id's manifest and its
+// cleanup descriptor, or empty when the kind does not stage a commit that
+// expects the given pointer content and this history has adopted no pending
+// commit (adopted).
+func (h *History[ID, M]) stagedTarget(id ID, expected string) (string, stagedCleanup[ID], error) {
+	if h.stager == nil || (h.adopted == "" && !h.stager.StagesCommit(expected)) {
+		return "", stagedCleanup[ID]{}, nil
+	}
+	if h.attemptStager != nil {
+		if h.attempt >= maxStagedAttempts {
+			return "", stagedCleanup[ID]{}, fmt.Errorf("lode: %s %s exceeded maximum staged attempts (%d)", h.noun, id, maxStagedAttempts)
+		}
+		return h.attemptStager.StagedAttemptPath(id, h.attempt), stagedCleanup[ID]{id: id, attempts: h.attempt + 1}, nil
+	}
+	p := h.stager.StagedPath(id)
+	return p, stagedCleanup[ID]{single: p}, nil
+}
+
+// PeekStaged loads snapshot id from its staged copy without recording it as
+// adopted. errs.NotFound when the kind stages nothing or no staged copy exists.
+func (h *History[ID, M]) PeekStaged(ctx context.Context, id ID) (*Snapshot[ID, M], error) {
+	if h.stager == nil {
+		return nil, h.errs.NotFound
+	}
+	if h.attemptStager != nil {
+		s, err := h.loadAttemptStaged(ctx, id)
+		if !errors.Is(err, h.errs.NotFound) {
+			return s, err
+		}
+	}
+	s, err := h.LoadAt(ctx, id, h.stager.StagedPath(id))
+	if err == nil {
+		s.Pending = true
+	}
+	return s, err
+}
+
+func (h *History[ID, M]) loadAttemptStaged(ctx context.Context, id ID) (*Snapshot[ID, M], error) {
+	var latest *Snapshot[ID, M]
+	for i := range maxStagedAttempts + 1 {
+		s, loadErr := h.LoadAt(ctx, id, h.attemptStager.StagedAttemptPath(id, i))
+		if errors.Is(loadErr, h.errs.NotFound) {
+			break
+		}
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if i == maxStagedAttempts {
+			return nil, fmt.Errorf("lode: staged %s %s exceeds maximum attempt limit (%d)", h.noun, id, maxStagedAttempts)
+		}
+		s.Pending = true
+		latest = s
+	}
+	if latest == nil {
+		return nil, h.errs.NotFound
+	}
+	if err := h.checkRemoval(ctx, "while loading staged "+h.noun); err != nil {
+		return nil, err
+	}
+	if committed, cErr := h.Snapshot(ctx, id); cErr == nil {
+		return committed, nil
+	} else if !errors.Is(cErr, h.errs.NotFound) {
+		return nil, cErr
+	}
+	return latest, nil
 }
 
 // LoadStaged loads snapshot id from its staged copy. errs.NotFound when the
@@ -1008,11 +1269,8 @@ func (h *History[ID, M]) stagedPath(id ID, expected string) string {
 // until one of them persists its canonical manifest, which then removes
 // the copy (releaseAdopted).
 func (h *History[ID, M]) LoadStaged(ctx context.Context, id ID) (*Snapshot[ID, M], error) {
-	if h.stager == nil {
-		return nil, h.errs.NotFound
-	}
-	s, err := h.LoadAt(ctx, id, h.stager.StagedPath(id))
-	if err == nil {
+	s, err := h.PeekStaged(ctx, id)
+	if err == nil && s.Pending {
 		h.adopted = id
 	}
 	return s, err
@@ -1026,37 +1284,49 @@ func (h *History[ID, M]) Newest(ctx context.Context) (*Snapshot[ID, M], error) {
 }
 
 // stage persists the staged copy at staged, when the kind stages. A copy
-// that exists already belongs to an earlier attempt of the same commit: a
-// dataset retries a conflicted commit under its snapshot ID, and the
-// attempt's copy can remain after a failed best-effort deletion.
-// That copy is kept. It differs from this attempt's only in the parent and
-// the creation time, and a dataset reads a staged copy only for the
-// settings, which every attempt records alike. Replacing it would open a
-// window in which the earlier attempt, if its pointer update was applied,
-// has no manifest at all. A Volume never retries under one ID.
-func (h *History[ID, M]) stage(ctx context.Context, staged string, data []byte) (bool, error) {
+// that exists already belongs to an earlier attempt at the same path and is
+// kept without overwriting.
+func (h *History[ID, M]) stage(ctx context.Context, id ID, staged string, data []byte) (bool, error) {
 	if staged == "" {
 		return false, nil
 	}
 	err := h.store.Put(ctx, staged, bytes.NewReader(data))
 	if h.errs.PathExists != nil && errors.Is(err, h.errs.PathExists) {
+		if h.inLoop && h.attemptStager != nil {
+			h.stagedID = id
+			h.stagedCount = max(h.stagedCount, h.attempt+1)
+		}
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if h.inLoop && h.attemptStager != nil {
+		h.stagedID = id
+		h.stagedCount = max(h.stagedCount, h.attempt+1)
+		h.stagedWrote = true
 	}
 	return true, nil
 }
 
 // unstagePublished allows staged cleanup to finish, within a limit, even if
 // the caller cancels after a fence check.
-func (h *History[ID, M]) unstagePublished(ctx context.Context, staged string) {
-	if staged == "" {
+func (h *History[ID, M]) unstagePublished(ctx context.Context, staged stagedCleanup[ID]) {
+	if staged.empty() {
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalCleanupTimeout)
 	defer cancel()
-	h.unstage(cleanupCtx, staged)
+	h.deleteCleanup(cleanupCtx, staged)
+}
+
+func (h *History[ID, M]) deleteCleanup(ctx context.Context, staged stagedCleanup[ID]) {
+	for i := staged.attempts - 1; i >= 0; i-- {
+		h.unstage(ctx, h.attemptStager.StagedAttemptPath(staged.id, i))
+	}
+	if staged.single != "" {
+		h.unstage(ctx, staged.single)
+	}
 }
 
 // unstage removes a staged copy whose contents are dispensable.
@@ -1069,7 +1339,7 @@ func (h *History[ID, M]) unstage(ctx context.Context, staged string) {
 
 // advancePointer returns the observed head. A descendant proves that the CAS
 // took effect even after another writer advanced the pointer again.
-func (h *History[ID, M]) advancePointer(ctx context.Context, expected string, id ID, staged string, stagedWrote bool) (ID, error) {
+func (h *History[ID, M]) advancePointer(ctx context.Context, expected string, id ID, cleanup stagedCleanup[ID], stagedWrote bool) (ID, error) {
 	writeErr := h.writePointer(ctx, expected, id)
 	if writeErr == nil {
 		return id, nil
@@ -1078,8 +1348,9 @@ func (h *History[ID, M]) advancePointer(ctx context.Context, expected string, id
 	head, err := h.ReadPointer(ctx)
 	if h.errs.Removed != nil && errors.Is(err, h.errs.Removed) {
 		if stagedWrote {
-			h.unstagePublished(ctx, staged)
+			h.unstagePublished(ctx, cleanup)
 		}
+		h.stagedCount = 0
 		return "", err
 	}
 	if err == nil {
@@ -1093,8 +1364,9 @@ func (h *History[ID, M]) advancePointer(ctx context.Context, expected string, id
 			fenceErr := h.checkRemoval(ctx, "after a lost pointer update")
 			if h.errs.Removed != nil && errors.Is(fenceErr, h.errs.Removed) {
 				if stagedWrote {
-					h.unstagePublished(ctx, staged)
+					h.unstagePublished(ctx, cleanup)
 				}
+				h.stagedCount = 0
 				return "", fenceErr
 			}
 			err = errors.Join(err, fenceErr)
@@ -1106,7 +1378,9 @@ func (h *History[ID, M]) advancePointer(ctx context.Context, expected string, id
 	if err != nil {
 		return "", manifestUncertain{fmt.Errorf("failed to reconcile latest pointer: %w", errors.Join(writeErr, err))}
 	}
-	h.unstage(ctx, staged)
+	if !h.inLoop || h.attemptStager == nil {
+		h.deleteCleanup(ctx, cleanup)
+	}
 	return "", fmt.Errorf("failed to update latest pointer: %w", writeErr)
 }
 
@@ -1187,7 +1461,12 @@ func (h *History[ID, M]) ancestor(ctx context.Context, id ID) (*Snapshot[ID, M],
 	s, err := h.Snapshot(ctx, id)
 	if errors.Is(err, h.errs.NotFound) {
 		if path := h.kind.AlternateAncestorPath(id); path != "" {
-			return h.LoadAt(ctx, id, path)
+			if alt, altErr := h.LoadAt(ctx, id, path); !errors.Is(altErr, h.errs.NotFound) {
+				return alt, altErr
+			}
+		}
+		if h.stager != nil {
+			return h.PeekStaged(ctx, id)
 		}
 	}
 	return s, err
@@ -1207,29 +1486,52 @@ func (h *History[ID, M]) Refresh(ctx context.Context) error {
 // errs.SnapshotConflict, backing off and refreshing the head between attempts.
 // With maxAttempts 0 the attempt runs exactly once.
 func (h *History[ID, M]) CommitLoop(ctx context.Context, cfg *retry.Config, attempt func() error) error {
+	h.inLoop = true
+	h.attempt = 0
+	h.stagedID = ""
+	h.stagedCount = 0
+	h.stagedWrote = false
 	var lastErr error
 	for n := 0; ; n++ {
+		h.attempt = n
 		if n > 0 {
 			if err := cfg.Backoff(ctx, n); err != nil { //nolint:errjoin // reason: a canceled backoff must stop the retry before the head is read again
+				h.finishLoop(ctx, err)
 				return err
 			}
 			if err := h.Refresh(ctx); err != nil { //nolint:errjoin // reason: the next attempt depends on the refreshed head
+				h.finishLoop(ctx, err)
 				return err
 			}
 		}
 		err := attempt()
 		if err == nil {
+			h.finishLoop(ctx, nil)
 			return nil
 		}
 		if errors.Is(err, ErrManifestUncertain) || !errors.Is(err, h.errs.SnapshotConflict) {
+			h.finishLoop(ctx, err)
 			return err
 		}
 		if err := h.checkRemoval(ctx, "after a conflict"); err != nil {
+			h.finishLoop(ctx, err)
 			return err
 		}
 		lastErr = err
 		if n >= cfg.MaxAttempts() {
+			h.finishLoop(ctx, lastErr)
 			return lastErr
 		}
 	}
+}
+
+func (h *History[ID, M]) finishLoop(ctx context.Context, err error) {
+	if err != nil && !errors.Is(err, ErrManifestUncertain) && h.stagedCount > 0 && h.attemptStager != nil {
+		h.unstagePublished(ctx, stagedCleanup[ID]{id: h.stagedID, attempts: h.stagedCount})
+	}
+	h.inLoop = false
+	h.attempt = 0
+	h.stagedID = ""
+	h.stagedCount = 0
+	h.stagedWrote = false
 }

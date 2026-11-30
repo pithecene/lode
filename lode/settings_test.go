@@ -138,7 +138,7 @@ func TestWrite_ManifestRecordsSettings(t *testing.T) {
 	}
 }
 
-func TestWrite_StagesOnlyTheFirstCommit(t *testing.T) {
+func TestWrite_StagesEveryCommit(t *testing.T) {
 	t.Parallel()
 	store := NewMemory()
 	lister := &listInjector{Store: store}
@@ -147,19 +147,24 @@ func TestWrite_StagesOnlyTheFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged := "datasets/events/staged/" + string(first.ID) + ".json"
-	if !slices.Contains(lister.deleted, staged) {
-		t.Errorf("deleted %v, want the first commit's staged manifest %s removed", lister.deleted, staged)
+	stagedFirst := "datasets/events/staged/" + string(first.ID) + "/000000.json"
+	if !slices.Contains(lister.deleted, stagedFirst) {
+		t.Errorf("deleted %v, want the first commit's staged manifest %s removed", lister.deleted, stagedFirst)
 	}
-	if exists(t, store, staged) {
+	if exists(t, store, stagedFirst) {
 		t.Error("staged manifest remains after the first commit")
 	}
 	lister.deleted = nil
-	if _, err := ds.Write(t.Context(), R(D{"n": 2}), nil); err != nil {
+	second, err := ds.Write(t.Context(), R(D{"n": 2}), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(lister.deleted) != 0 {
-		t.Errorf("deleted %v, want a later commit to stage nothing", lister.deleted)
+	stagedSecond := "datasets/events/staged/" + string(second.ID) + "/000000.json"
+	if !slices.Contains(lister.deleted, stagedSecond) {
+		t.Errorf("deleted %v, want the second commit's staged manifest %s removed", lister.deleted, stagedSecond)
+	}
+	if exists(t, store, stagedSecond) {
+		t.Error("staged manifest remains after the second commit")
 	}
 }
 
@@ -273,21 +278,30 @@ func TestWrite_SettingsOfAPendingFirstCommit(t *testing.T) {
 			t.Fatalf("got %v, want the newest manifest's settings enforced", err)
 		}
 	})
-	t.Run("an abandoned commit on a pending first commit is staged", func(t *testing.T) {
+	t.Run("an abandoned commit on a pending first commit completes first and stages itself", func(t *testing.T) {
 		store := NewMemory()
 		first, err := tryWrite(t, store, jsonl, R(D{"a": 1}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		pendFirst(t, store, first.ID)
-		faulty := testutil.NewFaultStore(store)
-		faulty.SetPutError(errors.New("injected: manifest write lost"), "/manifest.json")
+		// First verify Invariant P: if completing first.ID fails, the writer does
+		// not advance latest past first.ID.
+		blocked := testutil.NewFaultStore(store)
+		blocked.SetPutError(errors.New("injected: parent completion lost"), canonical(first.ID))
+		if _, err := tryWrite(t, blocked, jsonl, R(D{"a": 2})); err == nil {
+			t.Fatal("want commit to fail when pending parent completion fails")
+		}
+		// Now allow first.ID to complete and fail only on the child's canonical manifest.
+		faulty := &failChildManifestStore{Store: store, allowPath: canonical(first.ID)}
 		abandoned, err := tryWrite(t, faulty, jsonl, R(D{"a": 2}))
 		if err == nil {
 			t.Fatalf("got %+v, want the commit to fail after it advanced the pointer", abandoned)
 		}
-		recorder := testutil.NewKeyRecorder(store)
-		ds := openOn(t, recorder, jsonl)
+		if exists(t, store, "datasets/events/staged/"+string(first.ID)+".json") {
+			t.Error("first commit's staged copy remains after CompletePending")
+		}
+		ds := openOn(t, store, jsonl)
 		next, err := ds.Write(t.Context(), R(D{"a": 3}), nil)
 		if err != nil {
 			t.Fatalf("got %v, want the abandoned commit's staged copy to record the settings", err)
@@ -295,15 +309,8 @@ func TestWrite_SettingsOfAPendingFirstCommit(t *testing.T) {
 		if next.ParentSnapshotID == first.ID {
 			t.Fatalf("parent = %s, want the abandoned commit on %s", next.ParentSnapshotID, first.ID)
 		}
-		if exists(t, store, "datasets/events/staged/"+string(next.ParentSnapshotID)+".json") {
+		if exists(t, store, "datasets/events/staged/"+string(next.ParentSnapshotID)+"/000000.json") {
 			t.Error("the adopted commit's staged manifest remains after its child committed")
-		}
-		keys := recorder.Recorded(func() { _, err = ds.Write(t.Context(), R(D{"a": 4}), nil) })
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i := slices.IndexFunc(keys, func(k string) bool { return strings.Contains(k, "/staged/") }); i >= 0 {
-			t.Errorf("a commit after a completed one reached %s, want no staged copy", keys[i])
 		}
 	})
 	t.Run("a commit removes the staged copies of its pending ancestors", func(t *testing.T) {
@@ -314,8 +321,7 @@ func TestWrite_SettingsOfAPendingFirstCommit(t *testing.T) {
 		}
 		pendFirst(t, store, first.ID)
 		late := openOn(t, store, jsonl)
-		faulty := testutil.NewFaultStore(store)
-		faulty.SetPutError(errors.New("injected: manifest write lost"), "/manifest.json")
+		faulty := &failChildManifestStore{Store: store, allowPath: canonical(first.ID)}
 		if _, err := tryWrite(t, faulty, jsonl, R(D{"a": 2})); err == nil {
 			t.Fatal("want the commit to fail after it advanced the pointer")
 		}
@@ -323,10 +329,11 @@ func TestWrite_SettingsOfAPendingFirstCommit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, id := range []SnapshotID{first.ID, snap.ParentSnapshotID} {
-			if exists(t, store, "datasets/events/staged/"+string(id)+".json") {
-				t.Errorf("the staged copy of %s remains after its descendant committed", id)
-			}
+		if exists(t, store, "datasets/events/staged/"+string(first.ID)+".json") {
+			t.Errorf("the staged copy of %s remains after its descendant committed", first.ID)
+		}
+		if exists(t, store, "datasets/events/staged/"+string(snap.ParentSnapshotID)+"/000000.json") {
+			t.Errorf("the staged copy of %s remains after its descendant committed", snap.ParentSnapshotID)
 		}
 	})
 	t.Run("a staged copy of an earlier attempt is kept", func(t *testing.T) {
@@ -348,10 +355,22 @@ func TestWrite_SettingsOfAPendingFirstCommit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("got %v, want the earlier attempt's staged copy kept", err)
 		}
-		if stale != "datasets/events/staged/"+string(snap.ID)+".json" || exists(t, store, stale) {
+		if stale != "datasets/events/staged/"+string(snap.ID)+"/000000.json" || exists(t, store, stale) {
 			t.Fatalf("staged %q, want the commit's copy staged and then removed", stale)
 		}
 	})
+}
+
+type failChildManifestStore struct {
+	Store
+	allowPath string
+}
+
+func (s *failChildManifestStore) Put(ctx context.Context, p string, r io.Reader) error {
+	if strings.HasSuffix(p, "/manifest.json") && p != s.allowPath {
+		return errors.New("injected: manifest write lost")
+	}
+	return s.Store.Put(ctx, p, r)
 }
 
 // commitRace hides the canonical manifest at canonical from its first Get,

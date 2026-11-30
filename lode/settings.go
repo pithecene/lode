@@ -26,6 +26,7 @@ type settings struct {
 	checksum         string
 	partitioning     partitionScheme
 	flat             bool
+	protocol         string
 	customV11Paths   *legacyManifestPaths // non-nil only if a 1.1.0 manifest recorded custom directory names
 	legacy           bool                 // format 1.0.0
 }
@@ -62,6 +63,7 @@ func recordedSettings(m *Manifest, flat bool) (settings, error) {
 		checksum:         m.ChecksumAlgorithm,
 		partitioning:     partitionScheme{name: partitioner(m.Partitioner), keys: m.PartitionKeys},
 		flat:             m.Flat,
+		protocol:         m.PublicationProtocol,
 		legacy:           legacy(m),
 	}
 	if s.legacy {
@@ -81,6 +83,8 @@ type settingComparison struct {
 const (
 	legacyFormatVersion = "1.0.0"
 	v11FormatVersion    = "1.1.0"
+	v12FormatVersion    = "1.2.0"
+	v13FormatVersion    = "1.3.0"
 )
 
 func legacy(m *Manifest) bool { return m.FormatVersion == legacyFormatVersion }
@@ -117,6 +121,9 @@ func (s settings) mismatch(have settings) error {
 			settingComparison{"partition keys", fmt.Sprintf("%q", s.partitioning.keys), fmt.Sprintf("%q", have.partitioning.keys)},
 		)
 	}
+	if have.protocol != "" && s.protocol != have.protocol {
+		comparisons = append(comparisons, settingComparison{"publication protocol", s.protocol, have.protocol})
+	}
 	return firstMismatch("writer", comparisons)
 }
 
@@ -151,20 +158,34 @@ func firstMismatch(holder string, comparisons []settingComparison) error {
 }
 
 func (d *writer) checkSettings(ctx context.Context, parent SnapshotID) error {
-	if d.settled {
-		return nil
-	}
 	if parent == "" {
 		return d.rejectForeignHistory(ctx)
 	}
-	head, err := d.settingsManifest(ctx, parent)
+	if parent == d.verifiedHead && d.pendingHead != parent {
+		return nil
+	}
+	head, fromStaged, err := d.settingsManifest(ctx, parent)
 	if err != nil {
 		return err
 	}
-	return d.checkManifestSettings(ctx, head)
+	return d.checkManifestSettings(ctx, parent, head, fromStaged)
 }
 
-func (d *writer) checkManifestSettings(ctx context.Context, head *Manifest) error {
+func (d *writer) checkCommittedHeadSettings(ctx context.Context, headID SnapshotID) error {
+	if d.writes.compressor == nil || headID == "" || headID == d.verifiedHead {
+		return nil
+	}
+	snap, err := fromHistory(d.history.Snapshot(ctx, headID))
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to load the head's settings: %w", err)
+	}
+	return d.checkManifestSettings(ctx, headID, snap.Manifest, false)
+}
+
+func (d *writer) checkManifestSettings(ctx context.Context, headID SnapshotID, head *Manifest, fromStaged bool) error {
 	mine := d.settings()
 	recorded, err := recordedSettings(head, mine.flat)
 	if err != nil {
@@ -178,7 +199,16 @@ func (d *writer) checkManifestSettings(ctx context.Context, head *Manifest) erro
 			return err
 		}
 	}
-	d.settled = !recorded.legacy
+	if !recorded.legacy {
+		d.verifiedHead = headID
+	}
+	if fromStaged {
+		d.pendingHead = headID
+		d.pendingManifest = head
+	} else if d.pendingHead == headID {
+		d.pendingHead = ""
+		d.pendingManifest = nil
+	}
 	return nil
 }
 
@@ -287,27 +317,33 @@ func declaresManifest(head []byte) bool {
 	return false
 }
 
-func (d *writer) settingsManifest(ctx context.Context, parent SnapshotID) (*Manifest, error) {
-	canonical := func() (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, parent)) }
-	loaders := []func() (*Snapshot, error){
-		canonical,
-		func() (*Snapshot, error) { return fromHistory(d.history.LoadStaged(ctx, parent)) },
-		canonical,
-		func() (*Snapshot, error) { return fromHistory(d.history.Newest(ctx)) },
+func (d *writer) settingsManifest(ctx context.Context, parent SnapshotID) (*Manifest, bool, error) {
+	if s, err := fromHistory(d.history.Snapshot(ctx, parent)); err == nil {
+		return s.Manifest, false, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)
 	}
-	for _, load := range loaders {
+	if hs, err := d.history.LoadStaged(ctx, parent); err == nil {
+		return hs.Manifest, hs.Pending, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)
+	}
+	for _, load := range []func() (*Snapshot, error){
+		func() (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, parent)) },
+		func() (*Snapshot, error) { return fromHistory(d.history.Newest(ctx)) },
+	} {
 		s, err := load()
 		if err == nil {
-			return s.Manifest, nil
+			return s.Manifest, false, nil
 		}
 		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNoSnapshots) {
-			return nil, fmt.Errorf("failed to load the head's settings: %w", err)
+			return nil, false, fmt.Errorf("failed to load the head's settings: %w", err)
 		}
 	}
 	if err := d.rejectForeignHistory(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return nil, fmt.Errorf("lode: latest pointer names %s, and no manifest records the dataset's settings: %w", parent, ErrSnapshotConflict)
+	return nil, false, fmt.Errorf("lode: latest pointer names %s, and no manifest records the dataset's settings: %w", parent, ErrSnapshotConflict)
 }
 
 func (d *dataset) verifyLegacyKeys(ctx context.Context, head *Manifest, holder string) error {

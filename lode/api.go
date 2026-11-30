@@ -48,6 +48,16 @@ type Timestamped interface {
 // Manifest
 // -----------------------------------------------------------------------------
 
+const (
+	// PublicationProtocolCanonical identifies canonical-manifest publication on
+	// unpartitioned datasets in format version 1.3.0 and later.
+	PublicationProtocolCanonical = "canonical-v1"
+
+	// PublicationProtocolIndexFirst identifies pre-CAS partition-reference
+	// publication on partitioned datasets in format version 1.3.0 and later.
+	PublicationProtocolIndexFirst = "index-first-v1"
+)
+
 // Manifest describes the complete contents of a snapshot.
 //
 // A manifest is self-contained and includes the dataset ID, snapshot ID,
@@ -58,6 +68,11 @@ type Manifest struct {
 
 	// FormatVersion identifies the manifest schema version ("1.2.0").
 	FormatVersion string `json:"format_version"`
+
+	// PublicationProtocol identifies the transactional publication protocol
+	// ("canonical-v1" or "index-first-v1" from format 1.3.0; omitted on
+	// pre-1.3.0 manifests).
+	PublicationProtocol string `json:"publication_protocol,omitempty"`
 
 	// DatasetID identifies the dataset this manifest belongs to.
 	DatasetID DatasetID `json:"dataset_id"`

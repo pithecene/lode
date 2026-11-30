@@ -267,6 +267,7 @@ type dataset struct {
 	id             DatasetID
 	store          Store
 	layout         *pathLayout
+	sem            chan struct{}
 	codec          codecIdentity
 	components     components
 	anchorID       SnapshotID
@@ -279,8 +280,10 @@ type dataset struct {
 
 type writer struct {
 	*dataset
-	retry   retry.Config
-	settled bool
+	retry           retry.Config
+	verifiedHead    SnapshotID
+	pendingHead     SnapshotID
+	pendingManifest *Manifest
 	// writes are the components a write uses: the caller's, or the head's
 	// under WithRecordedComponents. The dataset's components stay the
 	// caller's, which resolve a snapshot's recorded names for reads.
@@ -313,7 +316,11 @@ func (k datasetKind) StagedPath(id SnapshotID) string {
 	return k.paths.stagedManifestPath(k.id, id)
 }
 
-func (datasetKind) StagesCommit(expected string) bool { return expected == "" }
+func (k datasetKind) StagedAttemptPath(id SnapshotID, attempt int) string {
+	return k.paths.stagedAttemptPath(k.id, id, attempt)
+}
+
+func (datasetKind) StagesCommit(string) bool { return true }
 
 func (k datasetKind) SnapshotsPrefix() string { return k.paths.snapshotsPrefix(k.id) }
 func (k datasetKind) ManifestPath(id SnapshotID) string {
@@ -373,6 +380,7 @@ func manifestIdentityErr(m *Manifest, wantDataset DatasetID, wantSnap SnapshotID
 var (
 	_ history.Kind[SnapshotID, Manifest] = datasetKind{}
 	_ history.Stager[SnapshotID]         = datasetKind{}
+	_ history.AttemptStager[SnapshotID]  = datasetKind{}
 )
 
 func toSnapshot(s *history.Snapshot[SnapshotID, Manifest]) *Snapshot {
@@ -386,11 +394,12 @@ func fromHistory(s *history.Snapshot[SnapshotID, Manifest], err error) (*Snapsho
 	return toSnapshot(s), nil
 }
 
-func newDataset(id DatasetID, store Store, l *pathLayout) *dataset {
+func newDataset(id DatasetID, store Store, l *pathLayout, sem chan struct{}) *dataset {
 	return &dataset{
 		id:      id,
 		store:   store,
 		layout:  l,
+		sem:     sem,
 		history: history.New(store, newDatasetKind(id, l, store), l.latestPointerPath(id), "manifest", historyErrors),
 	}
 }

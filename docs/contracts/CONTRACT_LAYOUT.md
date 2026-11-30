@@ -60,7 +60,9 @@ A dataset's object keys are determined by two orthogonal choices:
 
 Auxiliary control paths on every dataset layout (`<dataset dir>` is
 `datasets/<id>` by default and `<id>` when flat):
-- Staged first-commit manifest: `<dataset dir>/staged/<snapshot>.json`
+- Staged commit manifests: `<dataset dir>/staged/<snapshot>/<attempt>.json`
+  (6-digit zero-padded attempt index; legacy `<dataset dir>/staged/<snapshot>.json`
+  remains readable)
 - Expiry tombstones: `<dataset dir>/expired/<snapshot>`
 
 ### Topology Persistence and Compatibility

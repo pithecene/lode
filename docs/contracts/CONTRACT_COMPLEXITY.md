@@ -104,16 +104,19 @@ Opening a handle or view writes nothing to storage.
 
 | Operation | Store Calls (warm) | Store Calls (cold) | Memory |
 |-----------|-------------------|--------------------|--------|
-| `Records.Write` (unpartitioned) | 4–5 fixed (`Put` data + CAS + `Put` manifest + `Get` pointer) | scan fallback | O(R + encoded) |
-| `Records.Write` (`P` partitions) | `2P + 3` to `2P + 4` (`P` data `Put` + CAS + `1 + P` manifest `Put` + `Get` pointer) | scan fallback | O(R + encoded) |
-| `Blobs.Write` | 4–5 fixed | scan fallback | O(payload) |
-| `Blobs.StreamWrite` | 4–5 fixed | scan fallback | O(1) streaming |
-| `Records.StreamWrite` | 4–5 fixed | scan fallback | O(1) streaming |
+| `Records.Write` (unpartitioned) | 6–7 fixed (`Put` data + `Put` staged + CAS + `Put` manifest + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
+| `Records.Write` (`P` partitions) | `2P + 5` to `2P + 6` (`P` data `Put` + `Put` staged + CAS + `1 + P` manifest `Put` + `Get` pointer + `Delete` staged) | scan fallback | O(R + encoded) |
+| `Blobs.Write` | 6–7 fixed | scan fallback | O(payload) |
+| `Blobs.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
+| `Records.StreamWrite` | 6–7 fixed | scan fallback | O(1) streaming |
 
-One-time cold/first-commit additions:
-- A dataset's first commit (or commits on a writer that adopted a pending
-  first commit before any canonical manifest exists) adds `1 Put + 1 Delete`
-  for the staged manifest in `staged/`.
+Staging and pending-head notes:
+- Every dataset commit stages an immutable attempt copy under `staged/<id>/<attempt>.json`
+  before `CompareAndSwap` and deletes its staged attempt copy (or copies, in
+  descending order after CAS retries) once the canonical manifest is published.
+- When `latest` names a pending commit whose canonical manifest is not yet
+  persisted, `Latest`, view opens, and writers inspect the staged attempt keys
+  via sequential `Get` probes without calling `Store.List`.
 - Hot-path commits after open MUST NOT call `Store.List`.
 
 After a failed Dataset or Volume pointer CAS, reconciliation reads the pointer.

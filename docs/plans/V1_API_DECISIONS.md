@@ -905,3 +905,63 @@ The upgrade procedure in [`PUBLIC_API.md`](../../PUBLIC_API.md#upgrading-a-datas
 covers snapshot ID mapping and verification before cutover.
 
 **Status.** Accepted and implemented (2026-11-18) on `feat/v1-api-unification`.
+
+---
+
+## D13 — Transactional metadata protocol, per-commit staging, empty-partition semantics, and maintenance package split
+
+**Context.** Downstream dogfooding at ~100,000 snapshots exposed four pre-v1
+gaps in Hive partition publication and discovery:
+1. Under D10b, Hive partition manifests were written *after* `CompareAndSwap`,
+   so a crash after canonical publication left selective `Manifests(partition)`
+   incomplete until `Sweep` ran, forcing callers such as Quarry to fall back to
+   `O(dataset)` unfiltered enumeration (`234,000` manifest keys + `191,400`
+   data keys) whenever a partition returned zero manifests.
+2. `validateManifest` accepted arbitrary unknown `format_version` and
+   `partitioner` strings, and `writer.settled` skipped subsequent head settings
+   checks once a handle verified one manifest, preventing in-place fencing of
+   previously opened writers across protocol upgrades.
+3. Only a dataset's first commit staged its manifest before `CAS`, so `Latest`
+   and view opens encountering any later pending commit fell back to an
+   `O(dataset)` `Store.List` scan.
+4. `Manifests(partition)` returned `ErrNotFound` both when a dataset did not
+   exist and when an existing dataset had zero snapshots in `partition`, and
+   migration/inspection needed a clear package boundary outside core `lode`.
+
+**Decided (owner decision, 2026-11-28).**
+
+| Decision | Resolution |
+|---|---|
+| 1. Format fencing & publication protocol | Keep `partitioner` strictly orthogonal (`"noop"` or `"hive"`). Add `Manifest.PublicationProtocol` (`"canonical-v1"` on unpartitioned `1.3.0` datasets, `"index-first-v1"` on Hive `1.3.0` datasets, empty on `1.0.0`–`1.2.0`), enforce strict `SchemaName`/`FormatVersion`/`Partitioner`/`PublicationProtocol` allowlists in `Decode`, and replace `writer.settled` with head-ID tracking (`verifiedHead`) so handles re-validate settings and protocol whenever `latest` advances. |
+| 2. Per-commit staging & bounded pending depth | Stage every dataset commit before `CompareAndSwap` at immutable per-attempt keys `<dataset dir>/staged/<snapshot>/<06d>.json` (created ascending `0..k`, deleted descending `k..0` so probes require zero `Store.List` calls). Writers execute `CompletePending` on any pending head before advancing `latest`, bounding unresolved pending ancestry to a single hop and making `Latest` and view opens `O(1)` during pending commits. |
+| 3. Maintenance & inspection package split | Retain `Expire` and `Sweep` in `lode`. Place read-only verification and reporting in experimental `lode/inspect`, and administrative format migration and head recovery in experimental `lode/maintain`, sharing internal storage-engine primitives with `lode`. |
+| 4. Empty partition semantics | Querying `Manifests` on a non-empty `PartitionPath` of an existing dataset (at least one committed snapshot; a pending first commit in `latest` alone does not establish existence) yields zero items without error when no snapshots match, `ErrNotFound` when the dataset has no committed snapshots, `ErrRemoved` when fenced, `ErrInvalidPath` on invalid path, and `ErrNotPartitioned` on unpartitioned layouts. Add `WithMaxConcurrency(n)` on `Root` and `ReadRoot` (default `128`) to bound aggregate prefetch concurrency. |
+
+**Alternatives considered.**
+- **Overloading `partitioner` with `"hive-indexed"`.** Rejected: partitioning
+  describes physical directory layout, whereas publication protocol describes
+  how commitment is established, and changing `partitioner` alone could not
+  fence an already-open writer handle whose `settled` flag skipped subsequent
+  head checks.
+- **Embedding parent snapshot IDs into the `latest` pointer.** Rejected:
+  expands the pointer's responsibilities and wire encoding, and fails when the
+  named parent is itself still pending.
+- **Staging only the first commit or advancing past unresolved pending heads.**
+  Rejected: leaving later commits unstaged forces `O(dataset)` `Store.List`
+  recovery scans on pending heads, while staging without `CompletePending`
+  before advance replaces the scan with an unbounded traversal of pending
+  ancestors.
+- **Adding migration methods directly onto `*Records[T]` and `*Blobs`.**
+  Rejected: permanently widens the core v1 dataset surface with transient
+  format-transition operations that belong in an administrative package.
+- **Returning `ErrNotFound` when a partition filter matches zero snapshots on
+  an existing dataset.** Rejected: conflates an empty partition with a
+  nonexistent dataset, forcing callers to issue extra existence checks or full
+  scans.
+
+**Reopens / updates.** Reopens D10b (replacing post-CAS duplicate partition
+manifests with pre-CAS immutable `lode-partition-ref@1.0.0` references in
+format `1.3.0`) and updates D11's first-commit-only staging exception so
+dataset and volume commits both stage every commit before advancing `latest`.
+
+**Status.** Accepted (owner decision, 2026-11-28); implementation in progress.

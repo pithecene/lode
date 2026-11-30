@@ -34,14 +34,14 @@ func (r *testReader) view(ctx context.Context, id DatasetID) (*dataset, error) {
 	if err := validateDatasetID(id); err != nil {
 		return nil, err
 	}
-	head, err := resolveAnchor(ctx, r.root.store, id, viewCandidates(r.root.store, r.root.flat, id, nil), headAnchor{})
+	head, err := resolveAnchor(ctx, r.root.store, id, viewCandidates(r.root.store, r.root.flat, r.root.sem, id, nil), headAnchor{})
 	if err != nil {
 		return nil, err
 	}
 	if err := validateManifest(head.Manifest); err != nil {
 		return nil, err
 	}
-	return newDataset(id, r.root.store, newPathLayout(r.root.flat, head.partitioning())), nil
+	return newDataset(id, r.root.store, newPathLayout(r.root.flat, head.partitioning()), r.root.sem), nil
 }
 
 func (r *testReader) ListDatasets(ctx context.Context, opts DatasetListOptions) ([]DatasetID, error) {

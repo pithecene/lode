@@ -104,6 +104,10 @@ Every concrete view (`*RecordView[T]`, `*BlobView`) and writer handle
 ## Views and Dataset Read Surface
 
 `OpenReadOnly(factory, opts...)` opens a `*ReadRoot` over any `ObjectStore`.
+Passing `WithMaxConcurrency(n)` to `Open` or `OpenReadOnly` bounds the total
+number of concurrent store reads initiated by prefetching listings across all
+handles and views opened from that root (default `128`; `n <= 0` fails with
+`ErrInvalidArgument`).
 `ReadRoot.Records` returns a `*RecordView[T]`, and `ReadRoot.Blobs` returns a
 `*BlobView`. Writer handles (`*Records[T]`, `*Blobs`) expose the identical
 read and listing methods directly on the concrete types:
@@ -143,8 +147,11 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
 - Without `WithAnchor`, opening a view resolves the dataset's head
   ([`CONTRACT_CORE.md`](CONTRACT_CORE.md) §Head Pointer). Without
   `WithLayout`, it probes the head's canonical manifest under `snapshots/`
-  and then `segments/` (falling back to scanning when the pointer is absent
-  or pending) and adopts the dataset's layout from the opened manifest.
+  and then `segments/`, inspects the pending head's staged manifest to resolve
+  its committed parent in `O(1)` when the canonical manifest is not yet
+  persisted (`ErrNotFound` when a pending first commit has no committed
+  parent), and falls back to scanning only when pointerless or pre-staging,
+  adopting the dataset's layout from the opened manifest.
 - With `WithLayout(l)`, the view probes and scans only the manifest directory
   of `l`, returning `ErrSettingsMismatch` if the opened manifest records a
   different partitioner or Hive key list, if the head's canonical manifest
@@ -248,9 +255,19 @@ ReaderAt(ctx context.Context, obj ObjectRef) (io.ReaderAt, error)
   concurrent expiry), `Manifests` skips it without counting it toward
   `Limit`. Any other load or validation error (`ErrManifestInvalid`) is
   yielded once and stops iteration.
-- When the dataset holds no manifests in an unfiltered listing, `Manifests`
-  yields `ErrRemoved` if fenced with `lode:removed`, or `ErrNotFound`
-  otherwise, and stops.
+- On an unpartitioned dataset, passing a non-empty `partition` to `Manifests`
+  MUST yield `ErrNotPartitioned` and stop. On a Hive dataset, `partition` MAY
+  name either a full leaf partition or a partial-segment Hive subtree prefix
+  (`1..K` segments), scoping enumeration to that partition subtree.
+- When `Manifests` finds no matching manifests:
+  - In an unfiltered listing (`partition` is zero), `Manifests` yields
+    `ErrRemoved` if fenced with `lode:removed`, or `ErrNotFound` otherwise, and
+    stops.
+  - In a partition-filtered listing (`partition` is non-empty), `Manifests`
+    yields `ErrRemoved` if fenced with `lode:removed`, yields `ErrNotFound` if
+    the dataset has no committed snapshots (a pending first commit in `latest`
+    alone MUST NOT establish dataset existence), and yields zero items without
+    error when the dataset has at least one committed snapshot.
 
 A partition-filtered listing can omit a committed snapshot whose partition
 index is incomplete. Consumers that need a complete inventory must reconcile

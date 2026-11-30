@@ -2045,3 +2045,110 @@ func assertRemovedPending(t *testing.T, h *History[id, manifest], s *memStore, c
 		t.Fatal("completion left a manifest in a removed history")
 	}
 }
+
+type attemptStagingKind struct{ stagingKind }
+
+func (attemptStagingKind) StagedAttemptPath(i id, attempt int) string {
+	return fmt.Sprintf("c/staged/%s/%06d.json", i, attempt)
+}
+
+type attemptRaceFixture struct {
+	store     *memStore
+	attempt0  string
+	attempt1  string
+	canonical string
+	winner    []byte
+}
+
+func newAttemptRaceFixture(t *testing.T, snapID, parentA, parentB id) attemptRaceFixture {
+	t.Helper()
+	s := newMemStore()
+	put(t, s, parentA, "parent-a")
+	put(t, s, parentB, "parent-b")
+	s.objects[pointer] = []byte(snapID)
+
+	f := attemptRaceFixture{
+		store:     s,
+		attempt0:  attemptStagingKind{}.StagedAttemptPath(snapID, 0),
+		attempt1:  attemptStagingKind{}.StagedAttemptPath(snapID, 1),
+		canonical: testKind{}.ManifestPath(snapID),
+		winner:    []byte(fmt.Sprintf(`{"tag":"winner","parent":%q}`, parentB)),
+	}
+	s.objects[f.attempt0] = []byte(fmt.Sprintf(`{"tag":"stale","parent":%q}`, parentA))
+	s.objects[f.attempt1] = bytes.Clone(f.winner)
+	return f
+}
+
+func TestAttemptStaged_ConcurrentCleanupAndOverflow(t *testing.T) {
+	t.Parallel()
+	snapID := id(NewID())
+	parentA := id(NewID())
+	parentB := id(NewID())
+
+	t.Run("descending cleanup race during ascending probe resolves canonical commit", func(t *testing.T) {
+		f := newAttemptRaceFixture(t, snapID, parentA, parentB)
+		f.store.fail = func(op, p string) error {
+			if op == "get" && p == f.attempt1 {
+				f.store.objects[f.canonical] = bytes.Clone(f.winner)
+				delete(f.store.objects, f.attempt1)
+				delete(f.store.objects, f.attempt0)
+			}
+			return nil
+		}
+
+		h := New(f.store, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		got, err := h.Latest(t.Context())
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.ID != snapID || got.Manifest.Tag != "winner" {
+			t.Fatalf("Latest = %+v (%+v), want canonical winner %s", got, got.Manifest, snapID)
+		}
+	})
+
+	t.Run("complete pending rechecks canonical state when cleanup races", func(t *testing.T) {
+		f := newAttemptRaceFixture(t, snapID, parentA, parentB)
+		f.store.fail = func(op, p string) error {
+			if op == "get" && p == f.attempt1 {
+				f.store.objects[f.canonical] = bytes.Clone(f.winner)
+				delete(f.store.objects, f.attempt1)
+			}
+			return nil
+		}
+
+		h := New(f.store, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		if err := h.CompletePending(t.Context(), snapID); err != nil {
+			t.Fatalf("CompletePending: %v", err)
+		}
+		if !bytes.Equal(f.store.objects[f.canonical], f.winner) {
+			t.Fatalf("canonical = %s, want winner %s", f.store.objects[f.canonical], f.winner)
+		}
+		if _, exists := f.store.objects[f.attempt0]; exists {
+			t.Fatal("leftover attempt 0 was not cleaned up")
+		}
+	})
+
+	t.Run("attempt overflow is rejected explicitly in Advance and probing", func(t *testing.T) {
+		s := newMemStore()
+		h := New(s, attemptStagingKind{}, pointer, "test manifest", testErrors)
+		h.inLoop = true
+		h.attempt = maxStagedAttempts
+		err := h.Advance(t.Context(), "", snapID, &manifest{Tag: "overflow"}, []string{testKind{}.ManifestPath(snapID)})
+		if err == nil || !strings.Contains(err.Error(), "exceeded maximum staged attempts") {
+			t.Fatalf("Advance at maxStagedAttempts = %v, want explicit overflow error", err)
+		}
+
+		// Also verify probing rejects a store holding maxStagedAttempts+1 attempt slots.
+		for i := range maxStagedAttempts + 1 {
+			p := attemptStagingKind{}.StagedAttemptPath(snapID, i)
+			s.objects[p] = []byte(fmt.Sprintf(`{"tag":"a-%d"}`, i))
+		}
+		s.objects[pointer] = []byte(snapID)
+		if _, err := h.PeekStaged(t.Context(), snapID); err == nil || !strings.Contains(err.Error(), "exceeds maximum attempt limit") {
+			t.Fatalf("PeekStaged overflow = %v, want explicit overflow error", err)
+		}
+		if err := h.CompletePending(t.Context(), snapID); err == nil || !strings.Contains(err.Error(), "exceeds maximum attempt limit") {
+			t.Fatalf("CompletePending overflow = %v, want explicit overflow error", err)
+		}
+	})
+}

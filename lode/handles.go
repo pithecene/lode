@@ -214,7 +214,7 @@ func (r *Root) newWriter(id DatasetID, opts []DatasetOption) (*writer, *datasetC
 	if err != nil {
 		return nil, nil, err
 	}
-	d := &writer{dataset: newDataset(id, r.store, newPathLayout(r.flat, scheme)), retry: cfg.retry, recorded: cfg.recorded}
+	d := &writer{dataset: newDataset(id, r.store, newPathLayout(r.flat, scheme), r.sem), retry: cfg.retry, recorded: cfg.recorded}
 	d.components = components{compressor: cfg.compressor, checksum: cfg.checksum}
 	d.writes = d.components
 	return d, cfg, nil
@@ -228,14 +228,14 @@ func (d *writer) checkAtOpen(ctx context.Context) error {
 	if !d.recorded || parent == "" {
 		return d.checkSettings(ctx, parent)
 	}
-	head, err := d.settingsManifest(ctx, parent)
+	head, fromStaged, err := d.settingsManifest(ctx, parent)
 	if err != nil {
 		return err
 	}
 	if err := d.adoptRecordedComponents(head); err != nil {
 		return err
 	}
-	return d.checkManifestSettings(ctx, head)
+	return d.checkManifestSettings(ctx, parent, head, fromStaged)
 }
 
 func (d *writer) adoptRecordedComponents(m *Manifest) error {
@@ -313,7 +313,7 @@ func (r *ReadRoot) openView(ctx context.Context, id DatasetID, opts []ViewOption
 	if err := checkChecksumName(cfg.components.checksum); err != nil {
 		return nil, err
 	}
-	opened, err := resolveAnchor(ctx, r.store, id, viewCandidates(r.store, r.flat, id, cfg.layout), cfg.anchor)
+	opened, err := resolveAnchor(ctx, r.store, id, viewCandidates(r.store, r.flat, r.sem, id, cfg.layout), cfg.anchor)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func (r *ReadRoot) openView(ctx context.Context, id DatasetID, opts []ViewOption
 	if err != nil {
 		return nil, err
 	}
-	d := newDataset(id, r.store, newPathLayout(r.flat, cfg.partitioning(opened)))
+	d := newDataset(id, r.store, newPathLayout(r.flat, cfg.partitioning(opened)), r.sem)
 	if err := d.checkExpectedLayout(ctx, cfg.layout, opened.Manifest, recorded); err != nil {
 		return nil, err
 	}
@@ -404,6 +404,9 @@ func (headAnchor) resolve(ctx context.Context, cores viewCores) (*Snapshot, erro
 		if err := cores.rejectExcluded(ctx, pointed); err != nil {
 			return nil, err
 		}
+		if resolved, ok, pendErr := cores.resolvePendingHead(ctx, pointed); pendErr != nil || ok {
+			return resolved, pendErr
+		}
 	}
 	s, err := firstFound(cores.search, func(d *dataset) (*Snapshot, error) { return fromHistory(d.history.Newest(ctx)) })
 	if err == nil {
@@ -413,6 +416,49 @@ func (headAnchor) resolve(ctx context.Context, cores viewCores) (*Snapshot, erro
 		return nil, fmt.Errorf("failed to resolve the head of %s: %w", id, err)
 	}
 	return nil, fmt.Errorf("lode: dataset %s has no snapshot: %w", id, ErrNotFound)
+}
+
+func (c viewCores) resolvePendingHead(ctx context.Context, pointed SnapshotID) (*Snapshot, bool, error) {
+	id := c.search[0].id
+	staged, err := c.search[0].history.PeekStaged(ctx, pointed)
+	if err == nil {
+		if !staged.Pending {
+			return toSnapshot(staged), true, nil
+		}
+		if len(c.search) > 1 {
+			if committed, cErr := firstFound(c.search[1:], func(d *dataset) (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, pointed)) }); cErr == nil {
+				return committed, true, nil
+			} else if !isAbsence(cErr) {
+				return nil, false, fmt.Errorf("failed to resolve the head of %s: %w", id, cErr)
+			}
+		}
+		parent := staged.Manifest.ParentSnapshotID
+		if parent == "" {
+			return nil, false, fmt.Errorf("lode: dataset %s has no snapshot: %w", id, ErrNotFound)
+		}
+		s, loadErr := firstFound(c.search, func(d *dataset) (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, parent)) })
+		if loadErr == nil {
+			return s, true, nil
+		}
+		if !isAbsence(loadErr) {
+			return nil, false, fmt.Errorf("failed to resolve the head of %s: %w", id, loadErr)
+		}
+		if exErr := c.rejectExcluded(ctx, parent); exErr != nil {
+			return nil, false, exErr
+		}
+		return nil, false, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, false, fmt.Errorf("failed to resolve the head of %s: %w", id, err)
+	}
+	s, loadErr := firstFound(c.search, func(d *dataset) (*Snapshot, error) { return fromHistory(d.history.Snapshot(ctx, pointed)) })
+	if loadErr == nil {
+		return s, true, nil
+	}
+	if !isAbsence(loadErr) {
+		return nil, false, fmt.Errorf("failed to resolve the head of %s: %w", id, loadErr)
+	}
+	return nil, false, nil
 }
 
 func (headAnchor) String() string { return "head" }
@@ -451,8 +497,8 @@ type viewCores struct {
 	excluded []*dataset
 }
 
-func viewCandidates(store Store, flat bool, id DatasetID, expected *partitionScheme) viewCores {
-	core := func(s partitionScheme) *dataset { return newDataset(id, store, newPathLayout(flat, s)) }
+func viewCandidates(store Store, flat bool, sem chan struct{}, id DatasetID, expected *partitionScheme) viewCores {
+	core := func(s partitionScheme) *dataset { return newDataset(id, store, newPathLayout(flat, s), sem) }
 	if expected == nil {
 		return viewCores{search: []*dataset{core(noopScheme), core(hiveGrammar)}}
 	}
