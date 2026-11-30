@@ -283,8 +283,8 @@ of 4. The head, the last snapshot, is never expired or pre-canonical, so
 snapshot 250 or 1,000 stays live, and snapshots 400 and 800 are expired
 rather than pre-canonical. Read and Written are the bytes of the
 Gets and the Puts. The figures are means of
-three iterations (`-benchtime=3x`) at `3d52a73` on an Apple M5 with two
-processors and Go 1.27.3. They are synthetic: the store is in memory with
+three iterations (`-benchtime=3x`) at `3d52a73` on a fifth-generation Apple
+silicon machine with two processors and Go 1.27.3. They are synthetic: the store is in memory with
 1 ms injected per request, not S3, and a 1 ms timer on this machine
 sleeps somewhat longer than 1 ms.
 
