@@ -250,14 +250,29 @@ A dry-run migration issues exactly the Gets of an inspection, because it
 plans its repairs from the scan without reading again. A live migration adds,
 for each pre-canonical snapshot it promotes and each snapshot whose
 references it backfills, two `Exists` fence checks, one Get of `latest`,
-and the Puts of the batch.
+and the Puts of the batch. These fences and Puts run 64 batches at a time,
+with each batch's Puts in turn. The activation then adds a fixed eight
+requests: three Gets of `latest`, a staged copy's Put and Delete, the
+CompareAndSwap of `latest`, and the Puts of the activation manifest and of
+`index-complete.json`. The test holds every phase to its complete count of
+calls by operation and key role, so a call that a formula does not name
+fails it.
 
 The List is one call but S3 returns it in pages of 1,000 keys, fetched one
 after another, so it costs ⌈K / 1000⌉ sequential requests for a dataset of K
 keys. Data objects, references, and retained partition copies all count
-toward K, although the scan reads none of the data objects. The Gets run 64
-at a time. When each request takes the same latency, a scan's wall time is
-therefore about ⌈K / 1000⌉ + Gets / 64 latencies.
+toward K, although the scan reads none of the data objects. Only two
+batches of Gets run concurrently, 64 at a time: the tombstones, canonical
+manifests, and references together, then the partition copies of the
+pre-canonical snapshots. The pointer, the marker, and the tombstone copy
+checks run one after another, each tombstone's P checks in turn. When each
+request takes the same latency, a scan's wall time is therefore about
+
+1 + ⌈K / 1000⌉ + ⌈(T + canonical manifests + references) / 64⌉ + ⌈C / 64⌉ + 1 + T·P
+
+latencies, where C is the number of pre-canonical snapshots. The serial T·P
+term does not shrink with concurrency, so on a dataset with many tombstones
+it can exceed the concurrent Gets.
 
 The costs a later change could reduce, and what each would give up:
 
@@ -271,12 +286,18 @@ The costs a later change could reduce, and what each would give up:
   It would need to be a separate, explicitly lighter operation.
 - **Tombstone copy checks.** Each tombstone checks P partition copies,
   which after an expiry finds nothing. The Gets confirm that no live
-  partition copy contradicts the tombstone, so removing them needs the same
+  partition copy contradicts the tombstone. Running them concurrently, as
+  the other reads run, would keep that verification and remove the serial
+  T·P term from the wall time. Removing them would instead need the same
   explicit reduction in coverage.
 - **The listing.** The sequential pages grow with every data object. A scan
   that listed only the metadata it reads would need a listing by key role,
   which the dataset layout does not provide, because data objects share
-  their snapshot's partition prefix with its reference.
+  their snapshot's partition prefix with its reference. It would also stop
+  verifying what the data keys show: inspection reports a data object under
+  a snapshot that no manifest names as an orphan, so a metadata-only
+  listing would report no orphans. That too would be a lighter operation,
+  not an equivalent `VerifyDataset`.
 
 ## Benchmark inventory
 
