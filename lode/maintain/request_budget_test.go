@@ -491,6 +491,9 @@ var budgetSpecs = []budgetSpec{
 	{Snapshots: 24, Partitions: 1, PreCanonEach: 6, CopyEach: 4, ExpireEach: 8, Orphans: 3, Staged: 2},
 	{Snapshots: 24, Partitions: 3, PreCanonEach: 6, CopyEach: 4, ExpireEach: 8, Orphans: 3, Staged: 2},
 	{Snapshots: 48, Partitions: 3, PreCanonEach: 6, CopyEach: 4, ExpireEach: 8, Orphans: 5, Staged: 4},
+	// No pre-canonical snapshots: the live migration promotes nothing, so its
+	// budget holds no tombstone fence checks at all.
+	{Snapshots: 16, Partitions: 2, PreCanonEach: 0, CopyEach: 4, ExpireEach: 5, Orphans: 1, Staged: 1},
 }
 
 // TestMaintenanceRequestBudget measures each maintenance phase on paired

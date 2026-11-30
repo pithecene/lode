@@ -275,12 +275,13 @@ term does not shrink with concurrency, so on a dataset with many tombstones
 it can exceed the concurrent Gets.
 
 `BenchmarkMaintenanceRequestBudget` measured these phases on two legacy
-fixtures of four partitions per snapshot, with every twenty-fifth snapshot
-expired, every sixteenth remaining one pre-canonical, every fourth remaining
-one retaining partition copies, 50 orphan objects, and 5 staged attempts.
-The head is never expired or pre-canonical, and expiry takes precedence, so
-the last snapshot of 250 or 1,000 stays live and snapshots 400 and 800 are
-expired rather than pre-canonical. Read and Written are the bytes of the
+fixtures of four partitions per snapshot, 50 orphan objects, and 5 staged
+attempts. Numbering the snapshots from 1 in commit order, each snapshot is
+expired if its number is a multiple of 25; otherwise pre-canonical if it is
+a multiple of 16; otherwise it retains partition copies if it is a multiple
+of 4. The head, the last snapshot, is never expired or pre-canonical, so
+snapshot 250 or 1,000 stays live, and snapshots 400 and 800 are expired
+rather than pre-canonical. Read and Written are the bytes of the
 Gets and the Puts. The figures are means of
 three iterations (`-benchtime=3x`) at `3d52a73` on an Apple M5 with two
 processors and Go 1.27.3. They are synthetic: the store is in memory with
