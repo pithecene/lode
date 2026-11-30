@@ -274,6 +274,38 @@ latencies, where C is the number of pre-canonical snapshots. The serial T·P
 term does not shrink with concurrency, so on a dataset with many tombstones
 it can exceed the concurrent Gets.
 
+`BenchmarkMaintenanceRequestBudget` measured these phases on two legacy
+fixtures of four partitions per snapshot, with every sixteenth snapshot
+pre-canonical, every fourth retaining partition copies, every twenty-fifth
+expired, 50 orphan objects, and 5 staged attempts. The figures are means of
+three iterations (`-benchtime=3x`) at `3d52a73` on an Apple M5 with two
+processors and Go 1.27.3. They are synthetic: the store is in memory with
+1 ms injected per request, not S3, and a 1 ms timer on this machine
+sleeps somewhat longer than 1 ms.
+
+| Fixture | Phase | Requests | Gets | Not found | List pages | Keys | Wall (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 250 snapshots (L = 241, C = 15, T = 9) | Legacy inspection | 290 | 288 | 37 | 2 | 1,495 | 75.9 |
+| | Legacy dry run | 290 | 288 | 37 | 2 | 1,495 | 74.7 |
+| | Live migration | 2,045 | 547 | 37 | 2 | 1,495 | 147.4 |
+| | Migrated inspection | 1,256 | 1,253 | 36 | 3 | 2,476 | 87.1 |
+| | Migrated dry run | 1,256 | 1,253 | 36 | 3 | 2,476 | 87.7 |
+| 1,000 snapshots (L = 961, C = 60, T = 39) | Legacy inspection | 1,164 | 1,158 | 157 | 6 | 5,804 | 261.1 |
+| | Legacy dry run | 1,164 | 1,158 | 157 | 6 | 5,804 | 257.1 |
+| | Live migration | 8,139 | 2,182 | 157 | 6 | 5,804 | 419.8 |
+| | Migrated inspection | 5,013 | 5,003 | 156 | 10 | 9,710 | 384.2 |
+| | Migrated dry run | 5,013 | 5,003 | 156 | 10 | 9,710 | 371.5 |
+
+Every phase reached 64 concurrent Gets. On the larger fixture, migration
+multiplies the Gets of an inspection by 4.3 but its wall time by 1.5. By
+the model above, the legacy scan takes about 180 latencies, of which 156
+are the serial tombstone copy checks, and the migrated scan about 244: the
+3,844 added reference Gets run 64 at a time and cost about 60 latencies.
+How the costs divide on another dataset depends on its own L, P, T, and
+K, which these fixtures do not measure. The 3,391 and 1,228 seconds
+reported for the consumer dataset are observations of that dataset, not
+reproduced here.
+
 The costs a later change could reduce, and what each would give up:
 
 - **Reading every reference.** A reference holds its schema name and format
