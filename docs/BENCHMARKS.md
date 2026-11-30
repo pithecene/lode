@@ -211,6 +211,73 @@ commit to thirteen requests, which is the figure above.
 > Docker runtime, and scheduler noise, so absolute S3 latency depends on
 > the container environment, not the library.
 
+### Maintenance scans
+
+`TestMaintenanceRequestBudget` and `BenchmarkMaintenanceRequestBudget` in
+`lode/maintain/request_budget_test.go` measure the requests of
+`inspect.VerifyDataset` and `maintain.MigrateIndexFirst` on paired forms of
+one Hive dataset: a legacy form (formats 1.0.0 and 1.2.0, no partition
+references, no `index-complete.json`) and the form that live migration
+leaves. The fixtures hold snapshots that span several partitions,
+pre-canonical snapshots, retained partition manifest copies, tombstones,
+orphan objects, and staged attempts. Each phase runs through the request
+meter, and each call is attributed to its operation and to the role of its
+key. The test holds the inspection and dry-run phases to zero mutating
+requests and unchanged stored bytes, and both forms to the same rows,
+tombstones, orphans, and staged attempts.
+
+A scan, which both inspection and migration begin with, issues one List of
+the whole dataset and reads, with up to 64 concurrent Gets:
+
+| Read | Gets |
+|---|---|
+| `latest` and `index-complete.json` | 2 |
+| Tombstones | T |
+| Canonical manifests | one per canonical snapshot |
+| Partition references | one per reference |
+| Partition manifest copies | one per pre-canonical snapshot, and P per tombstone |
+
+Here L is the number of live snapshots, P the partitions that each owns,
+and T the number of tombstones. A legacy dataset has no references, so its
+scan takes 2 + L + T(1 + P) Gets. The migrated dataset holds L + 1
+canonical manifests and L·P references, so its scan takes
+3 + L + L·P + T(1 + P) Gets. Migration therefore multiplies the Gets of
+every later inspection by about 1 + P for each live snapshot. The partition
+manifest copies that a tombstone check reads no longer exist after an
+expiry, so each of those T·P Gets finds nothing.
+
+A dry-run migration issues exactly the Gets of an inspection, because it
+plans its repairs from the scan without reading again. A live migration adds,
+for each pre-canonical snapshot it promotes and each snapshot whose
+references it backfills, two `Exists` fence checks, one Get of `latest`,
+and the Puts of the batch.
+
+The List is one call but S3 returns it in pages of 1,000 keys, fetched one
+after another, so it costs ⌈K / 1000⌉ sequential requests for a dataset of K
+keys. Data objects, references, and retained partition copies all count
+toward K, although the scan reads none of the data objects. The Gets run 64
+at a time. When each request takes the same latency, a scan's wall time is
+therefore about ⌈K / 1000⌉ + Gets / 64 latencies.
+
+The costs a later change could reduce, and what each would give up:
+
+- **Reading every reference.** A reference holds its schema name and format
+  version and the dataset, snapshot, and partition that its key already
+  names (`internal/partref`). Reading it lets
+  inspection report a reference whose content does not match its key
+  (`invalid-reference`). Checking references by key alone would remove L·P
+  Gets from every scan of a migrated dataset, but it would no longer detect
+  a corrupted reference, so it would narrow what `VerifyDataset` verifies.
+  It would need to be a separate, explicitly lighter operation.
+- **Tombstone copy checks.** Each tombstone checks P partition copies,
+  which after an expiry finds nothing. The Gets confirm that no live
+  partition copy contradicts the tombstone, so removing them needs the same
+  explicit reduction in coverage.
+- **The listing.** The sequential pages grow with every data object. A scan
+  that listed only the metadata it reads would need a listing by key role,
+  which the dataset layout does not provide, because data objects share
+  their snapshot's partition prefix with its reference.
+
 ## Benchmark inventory
 
 | Benchmark | Location | Backend | Status |
@@ -227,6 +294,7 @@ commit to thirteen requests, which is the figure above.
 | `BenchmarkJSONLCodec_Decode` | `lode/bench_test.go` | In-memory (three, one thousand, and one hundred thousand records) | Done |
 | `BenchmarkJSONLCodec_DecodeLineLength` | `lode/bench_test.go` | In-memory (lines of 1, 16, 48, and 256 KiB) | Done |
 | `BenchmarkZstd_Compress` | `lode/bench_test.go` | None (1 KiB and 64 MiB streams) | Done |
+| `BenchmarkMaintenanceRequestBudget` | `lode/maintain/request_budget_test.go` | In-memory (1 ms injected per request) | Done |
 | `BenchmarkFindCoveringBlocks` | `lode/volume/volume_test.go` | In-memory | Done |
 | `BenchmarkMergeBlocks` | `lode/volume/volume_test.go` | In-memory | Done |
 
