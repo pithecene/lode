@@ -11,6 +11,26 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.19.0] - 2026-11-29
+
+### Added
+
+- **Index-first Hive partition references and completeness checks**: Hive commits under format `1.3.0` write immutable `partitions/<p>/segments/<id>/reference` objects before `CompareAndSwap`, and empty-born `1.3.0` Hive datasets persist `index-complete.json`. `IndexComplete(ctx)` reports whether the partition reference index covers all committed history, and `ManifestListOptions.RequireComplete` returns `ErrIndexIncomplete` on an unmigrated or regressed Hive dataset. Across `15,000`, `100,000`, and `1,000,000` snapshots, a cold read of a five-commit Hive run issues `1` `List` page, `13` `Get` calls, `1` `Exists` call, and `0` `expired/` listings. `CONTRACT_LAYOUT.md` and `CONTRACT_READ_API.md` state the rules.
+- **Root-level prefetch concurrency cap**: `lode.WithMaxConcurrency(n)` bounds concurrent `Manifests` prefetch reads across every handle and view opened from a `Root` or `ReadRoot` (default `128`). `CONTRACT_READ_API.md` § Listing states the rule.
+- **Dataset inspection and maintenance packages (experimental)**: `lode/inspect` adds read-only `VerifyDataset` (`WithFlatPaths`, `WithMaxConcurrency`) to audit head state, format versions, missing partition references, incomplete expiries, orphans, and protocol regressions. `lode/maintain` adds `MigrateIndexFirst` and `RecoverHead` (`WithDryRun`, `WithFlatPaths`, `WithMaxConcurrency`, `WithCodecDescription`, `WithTargetHead`, and retry options) to migrate legacy datasets to format `1.3.0` and repair uncommitted or missing head pointers. Both packages stay outside the v1.0 compatibility commitment until their stability gate passes (`V1_API_DECISIONS.md` D13).
+
+### Changed
+
+- **Manifest format `1.3.0`, publication protocols, and per-attempt commit staging**: Lode now writes `lode-manifest@1.3.0` with `PublicationProtocol` set to `"canonical-v1"` on unpartitioned datasets and `"index-first-v1"` on Hive datasets. Hive commits write one canonical manifest instead of post-CAS partition manifest copies. Every dataset commit stages an immutable attempt at `staged/<id>/<attempt>.json` before `CompareAndSwap`, and writers complete any pending head before advancing `latest`. Manifest decoding enforces strict allowlists on `schema_name`, `format_version`, `partitioner`, and `publication_protocol`, and writers re-verify head settings whenever `latest` advances. `CONTRACT_CORE.md`, `CONTRACT_LAYOUT.md`, and `CONTRACT_WRITE_API.md` state the rules.
+- **Empty Hive partitions and subtree `Manifests` queries**: `Manifests` on a non-empty `PartitionPath` of an existing dataset now yields zero items without error when no snapshots match, while a dataset with no committed snapshots still returns `ErrNotFound`. Prefix `PartitionPath` queries match multi-key Hive subtrees without requiring leaf segment directories. `CONTRACT_READ_API.md` § Listing states the rule.
+- **Format `1.3.0` migration procedure**: Modern readers still read `1.0.0`, `1.1.0`, and `1.2.0` datasets in place, and unmigrated Hive datasets report `IndexComplete` as `false`. Before running `maintain.MigrateIndexFirst` in place, operators must stop and exclude all pre-`0.19.0` writers and maintenance processes so no older binary appends an unindexed `1.2.0` snapshot. When operational exclusion cannot hold, operators must cut over to a new dataset ID instead of migrating in place. After migration, run `inspect.VerifyDataset` to confirm `Healthy()` and `IndexComplete`, and modern writers and `RequireComplete` readers fail closed if a pre-`1.3.0` head reappears. `CONTRACT_LAYOUT.md` states the rule.
+
+### Fixed
+
+- **Sub-minute orphan sweep fencing and staged reconciliation**: Writers now check `aborted/<id>.json` after staging and before `CompareAndSwap` without a one-minute blind window, and never delete their own canonical manifest after winning `CompareAndSwap`. `Sweep` writes `aborted/<id>.json` before probing staged and canonical manifests, reclaims superseded staged attempts once `latest` moves past their expected parent, spares in-flight attempts whose expected parent still matches `latest`, and applies the same staged check during `DryRun`. Transient read errors during concurrent manifest-completion checks propagate directly instead of returning `ErrPathExists`. `CONTRACT_RETENTION.md` § Unreferenced-Object Sweep states the rule.
+
+---
+
 ## [0.18.7] - 2026-11-27
 
 ### Changed
@@ -648,7 +668,8 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/lode/compare/v0.18.7...HEAD
+[Unreleased]: https://github.com/pithecene/lode/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/pithecene/lode/compare/v0.18.7...v0.19.0
 [0.18.7]: https://github.com/pithecene/lode/compare/v0.18.6...v0.18.7
 [0.18.6]: https://github.com/pithecene/lode/compare/v0.18.5...v0.18.6
 [0.18.5]: https://github.com/pithecene/lode/compare/v0.18.4...v0.18.5

@@ -16,15 +16,15 @@ before Lode receives the v1.0 tag.
 
 ---
 
-## Current Assessment (2026-11-26)
+## Current Assessment (2026-11-29)
 
-- **Releases:** Quarry v0.20.2 pins Lode v0.18.5. Both released on 2026-11-25. Recording these versions does not change the status of any readiness criterion. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
-- **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.2.0` reads `1.0.0` and `1.1.0` datasets with standard internal names.
+- **Releases:** Quarry v0.20.2 pins Lode v0.18.5. Both released on 2026-11-25. Lode v0.19.0 releases on 2026-11-29. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
+- **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.3.0` reads `1.0.0`, `1.1.0`, and `1.2.0` datasets with standard internal names.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
 - **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8). §3's "no Dataset API changes" and §1's "option surface has not expanded since v0.9.1" fail as worded.
-- **Time-gated:** v0.18.0 released the D12 unification on 2026-11-20 and restarted the sentinel and manifest format (`1.2.0`) freeze windows, which pass on 2026-12-18 absent another reset. v0.18.6 released `ManifestListOptions.Prefetch` (lode#436) on 2026-11-26 and restarted the API surface window, which passes on 2026-12-24 (§1, §2).
-- **Renegotiated (D9):** Volume is experimental for v1.0. Volume dogfooding (§4) and `volume.Manifest` stability (§2) gate Volume leaving experimental, not the v1.0 tag.
+- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29 and restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2).
+- **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
 
 ---
@@ -115,37 +115,42 @@ In these criteria, @pithecene observed every recorded evidence entry.
 
 ### 1. API Surface Freeze
 
-- [ ] No public type, function, or method signature in the v1.0-promised surface has changed for 4+ weeks after first downstream integration (experimental Volume excluded, D9)
-  - **Status:** Time-gated. v0.18.3 released the option `WithRecordedComponents()` (lode#419, requested by Quarry) on 2026-11-21 and restarted the window. v0.18.6 restarted it on 2026-11-26 with the field `ManifestListOptions.Prefetch` (lode#436). A downstream consumer needs that field to list a whole dataset quickly (private). The window now passes on 2026-12-24.
+- [ ] No public type, function, or method signature in the v1.0-promised surface has changed for 4+ weeks after first downstream integration (experimental Volume, `lode/inspect`, and `lode/maintain` excluded, D9 and D13)
+  - **Status:** Time-gated. v0.18.6 restarted the window on 2026-11-26 with `ManifestListOptions.Prefetch` (lode#436). v0.19.0 restarted it on 2026-11-29 with `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and the format `1.3.0` constants (D13). The window now passes on 2026-12-27.
   - **Evidence:** v0.18.3 adds the dataset option `WithRecordedComponents()`, which Quarry's zstd and SHA-256 writers (quarry#424) needed. No existing signature changes. (2026-11-21, lode)
   - **Evidence:** lode#436 adds `ManifestListOptions.Prefetch`, a bounded prefetch of manifest loads. No existing signature changes, and the manifest format stays the same. (2026-11-26, lode)
+  - **Evidence:** v0.19.0 (D13) adds `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and protocol constants in `lode`, and places inspection and migration in experimental `lode/inspect` and `lode/maintain`. (2026-11-29, lode)
   - **Issue:** lode#175
 
 - [ ] No new sentinel errors added to the v1.0-promised surface for 4+ weeks after first downstream integration (experimental Volume excluded, D9. Freeze window reset: v0.11.0 added `ErrSnapshotExpired` and `ErrHeadUncommitted`)
-  - **Status:** Time-gated. v0.18.0 released the D12 sentinels on 2026-11-20 and restarted the window, which passes on 2026-12-18.
+  - **Status:** Time-gated. v0.18.0 released the D12 sentinels on 2026-11-20. v0.19.0 added `ErrIndexIncomplete` (D13, lode#451) on 2026-11-29 and restarted the window, which passes on 2026-12-27.
   - **Evidence:** v0.18.0 (D12) adds `ErrChecksumMismatch`, `ErrNotPartitioned`, and `ErrRemoved` (shared with `volume.ErrRemoved`). It removes `ErrNoManifests`, `ErrNilIterator`, and `ErrPartitionPrefixNotSupported`. (2026-11-20, lode)
+  - **Evidence:** v0.19.0 (D13) adds `ErrIndexIncomplete` for `Manifests` calls with `RequireComplete` on unmigrated or regressed Hive datasets. (2026-11-29, lode)
   - **Issue:** none
 
 - [x] Every candidate in `docs/plans/V1_API_DECISIONS.md` carries the mark accepted (and shipped) or rejected, and none stays open
-  - **Status:** Met. Every decision through D12 has the status accepted or superseded, and none is open.
+  - **Status:** Met. Every decision through D13 has the status accepted or superseded, and none is open.
   - **Evidence:** D12 has the status accepted and implemented. It unifies the v1.0.0 surface and format `1.2.0` across `lode`, `lode/s3`, and `lode/volume`. (2026-11-18, lode)
+  - **Evidence:** D13 has the status accepted and implemented in v0.19.0 across `lode`, `lode/inspect`, and `lode/maintain`. (2026-11-29, lode)
   - **Issue:** none
 
 - [x] `PUBLIC_API.md` matches exported symbols in `lode/api.go` with zero discrepancies
   - **Status:** Met. `internal/apidoc` enforces the parity in both directions.
-  - **Evidence:** `PUBLIC_API.md` documents every exported top-level identifier of `lode`, `lode/s3`, and `lode/volume` and names no removed identifier. `TestEveryExportIsDocumented`, `TestEveryQualifiedNameExists`, and `TestEveryContractIsIndexedAndTypesExist` check it, updated in lockstep with D12. (2026-11-18, lode)
+  - **Evidence:** `PUBLIC_API.md` documents every exported top-level identifier of `lode`, `lode/s3`, `lode/volume`, `lode/inspect`, and `lode/maintain` and names no removed identifier. `TestEveryExportIsDocumented`, `TestEveryQualifiedNameExists`, and `TestEveryContractIsIndexedAndTypesExist` check it in lockstep with D13. (2026-11-29, lode)
   - **Issue:** none
 
-- [ ] Option surface of the v1.0-promised API has not expanded since v0.9.1 (experimental Volume options excluded, D9. Freeze window reset: v0.9.1 added WithRetryObserver, and v0.9.0 added WithRetryCount/BaseDelay/MaxDelay/Jitter and ErrOptionNotValidForVolume and removed VolumeOption and WithVolumeChecksum)
-  - **Status:** Not met as worded. D12 (v0.18.0) and v0.18.3, which released `WithRecordedComponents()` (lode#419, requested by Quarry) on 2026-11-21, expanded the option surface after v0.9.1. v0.18.6 then added the listing option `ManifestListOptions.Prefetch` (lode#436) on 2026-11-26. Read as four weeks without another option change, the window passes on 2026-12-24, and that reading needs the renegotiation that the Gate Rule requires. The manifest format is unchanged by it.
+- [ ] Option surface of the v1.0-promised API has not expanded since v0.9.1 (experimental Volume, `lode/inspect`, and `lode/maintain` options excluded, D9 and D13. Freeze window reset: v0.9.1 added WithRetryObserver, and v0.9.0 added WithRetryCount/BaseDelay/MaxDelay/Jitter and ErrOptionNotValidForVolume and removed VolumeOption and WithVolumeChecksum)
+  - **Status:** Not met as worded. D12 (v0.18.0), v0.18.3 (`WithRecordedComponents()`, 2026-11-21), v0.18.6 (`ManifestListOptions.Prefetch`, 2026-11-26), and v0.19.0 (`WithMaxConcurrency` and `ManifestListOptions.RequireComplete`, 2026-11-29) expanded the option surface after v0.9.1. Read as four weeks without another option change, the window passes on 2026-12-27, and that reading needs the renegotiation that the Gate Rule requires.
   - **Evidence:** v0.18.3 adds one public option, the dataset option `WithRecordedComponents()`. `WithChecksum` keeps its signature, and a writer or view that opens with a checksum without a name now fails. (2026-11-21, lode)
+  - **Evidence:** v0.19.0 (D13) adds root option `WithMaxConcurrency` and listing field `ManifestListOptions.RequireComplete`. (2026-11-29, lode)
   - **Issue:** none
 
 ### 2. Manifest Format Freeze
 
 - [ ] `Manifest` struct fields unchanged for 4+ weeks
-  - **Status:** Time-gated. v0.18.0 released manifest format `1.2.0` (D12) on 2026-11-20, so the window passes on 2026-12-18.
+  - **Status:** Time-gated. v0.19.0 released manifest format `1.3.0` (`PublicationProtocol` and `PartitionIndex`, D13) on 2026-11-29, so the window passes on 2026-12-27.
   - **Evidence:** Format `1.2.0`, released in v0.18.0, replaces `files` (`[]FileRef`) with `objects` (`[]ObjectRef`) and `paths` (`ManifestPaths`) with `flat` (`bool`). It reads formats `1.0.0` and `1.1.0` in place for standard or flat layouts with standard internal names, and datasets with custom internal names require [migration](../../PUBLIC_API.md#upgrading-a-dataset-with-custom-internal-names). (2026-11-20, lode)
+  - **Evidence:** Format `1.3.0`, released in v0.19.0, adds `PublicationProtocol` and `PartitionIndex` for index-first Hive partition references while reading `1.0.0`, `1.1.0`, and `1.2.0` datasets in place. (2026-11-29, lode)
   - **Issue:** none
 
 - [x] ~~`VolumeManifest` struct fields unchanged for 4+ weeks~~ Reclassified: Volume stability gate (`V1_API_DECISIONS.md` D9)
@@ -277,7 +282,7 @@ real data. The criteria of this section remain unmet.
 
 - [x] All twelve contract files reviewed: no "planned"/"draft"/"future" language for shipped features
   - **Status:** Met.
-  - **Evidence:** All twelve contract files in `docs/contracts/` state invariants only and reflect the D12 surface and format `1.2.0`. `TestEveryContractIsIndexedAndTypesExist` in `internal/apidoc` checks that `docs/ARCH_INDEX.md` indexes each contract and that each contract declares only live exported types. (2026-11-18, lode)
+  - **Evidence:** All twelve contract files in `docs/contracts/` state invariants only and reflect the D13 surface and format `1.3.0`. `TestEveryContractIsIndexedAndTypesExist` in `internal/apidoc` checks that `docs/ARCH_INDEX.md` indexes each contract and that each contract declares only live exported types. (2026-11-29, lode)
   - **Issue:** none
 
 - [x] All examples pass (`task examples`)

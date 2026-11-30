@@ -21,7 +21,10 @@ signatures, but they define what v1.0 promises about commits and listing.
 D11 decides the v1.0 construction and record surface, judged at the call
 sites of Quarry and the examples; it supersedes D1, D2, D3, and the
 fixed-name part of D8. D12 records the final pre-v1 API unification and
-manifest format 1.2.0 pass across `lode`, `lode/s3`, and `lode/volume`.
+manifest format 1.2.0 pass across `lode`, `lode/s3`, and `lode/volume`. D13
+establishes format 1.3.0 index-first partition publication, per-attempt commit
+staging, empty-partition semantics, and experimental `lode/inspect` and
+`lode/maintain`.
 
 ---
 
@@ -964,4 +967,5 @@ manifests with pre-CAS immutable `lode-partition-ref@1.0.0` references in
 format `1.3.0`) and updates D11's first-commit-only staging exception so
 dataset and volume commits both stage every commit before advancing `latest`.
 
-**Status.** Accepted (owner decision, 2026-11-28); implementation in progress.
+**Status.** Accepted (owner decision, 2026-11-28) and implemented, shipped in
+v0.19.0.
