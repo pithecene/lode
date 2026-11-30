@@ -657,6 +657,7 @@ func liveForm(sh budgetShape, spec budgetSpec) budgetForm {
 	} {
 		f.calls[k] += v
 	}
+	f.calls = nonZero(f.calls)
 	return f
 }
 

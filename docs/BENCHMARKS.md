@@ -275,26 +275,30 @@ term does not shrink with concurrency, so on a dataset with many tombstones
 it can exceed the concurrent Gets.
 
 `BenchmarkMaintenanceRequestBudget` measured these phases on two legacy
-fixtures of four partitions per snapshot, with every sixteenth snapshot
-pre-canonical, every fourth retaining partition copies, every twenty-fifth
-expired, 50 orphan objects, and 5 staged attempts. The figures are means of
+fixtures of four partitions per snapshot, with every twenty-fifth snapshot
+expired, every sixteenth remaining one pre-canonical, every fourth remaining
+one retaining partition copies, 50 orphan objects, and 5 staged attempts.
+The head is never expired or pre-canonical, and expiry takes precedence, so
+the last snapshot of 250 or 1,000 stays live and snapshots 400 and 800 are
+expired rather than pre-canonical. Read and Written are the bytes of the
+Gets and the Puts. The figures are means of
 three iterations (`-benchtime=3x`) at `3d52a73` on an Apple M5 with two
 processors and Go 1.27.3. They are synthetic: the store is in memory with
 1 ms injected per request, not S3, and a 1 ms timer on this machine
 sleeps somewhat longer than 1 ms.
 
-| Fixture | Phase | Requests | Gets | Not found | List pages | Keys | Wall (ms) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| 250 snapshots (L = 241, C = 15, T = 9) | Legacy inspection | 290 | 288 | 37 | 2 | 1,495 | 75.9 |
-| | Legacy dry run | 290 | 288 | 37 | 2 | 1,495 | 74.7 |
-| | Live migration | 2,045 | 547 | 37 | 2 | 1,495 | 147.4 |
-| | Migrated inspection | 1,256 | 1,253 | 36 | 3 | 2,476 | 87.1 |
-| | Migrated dry run | 1,256 | 1,253 | 36 | 3 | 2,476 | 87.7 |
-| 1,000 snapshots (L = 961, C = 60, T = 39) | Legacy inspection | 1,164 | 1,158 | 157 | 6 | 5,804 | 261.1 |
-| | Legacy dry run | 1,164 | 1,158 | 157 | 6 | 5,804 | 257.1 |
-| | Live migration | 8,139 | 2,182 | 157 | 6 | 5,804 | 419.8 |
-| | Migrated inspection | 5,013 | 5,003 | 156 | 10 | 9,710 | 384.2 |
-| | Migrated dry run | 5,013 | 5,003 | 156 | 10 | 9,710 | 371.5 |
+| Fixture | Phase | Requests | Gets | Not found | List pages | Keys | Read (B) | Written (B) | Wall (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 250 snapshots (L = 241, C = 15, T = 9) | Legacy inspection | 290 | 288 | 37 | 2 | 1,495 | 228,834 | 0 | 75.9 |
+| | Legacy dry run | 290 | 288 | 37 | 2 | 1,495 | 228,834 | 0 | 74.7 |
+| | Live migration | 2,045 | 547 | 37 | 2 | 1,495 | 238,158 | 188,184 | 147.4 |
+| | Migrated inspection | 1,256 | 1,253 | 36 | 3 | 2,476 | 403,135 | 0 | 87.1 |
+| | Migrated dry run | 1,256 | 1,253 | 36 | 3 | 2,476 | 403,135 | 0 | 87.7 |
+| 1,000 snapshots (L = 961, C = 60, T = 39) | Legacy inspection | 1,164 | 1,158 | 157 | 6 | 5,804 | 914,824 | 0 | 261.1 |
+| | Legacy dry run | 1,164 | 1,158 | 157 | 6 | 5,804 | 914,824 | 0 | 257.1 |
+| | Live migration | 8,139 | 2,182 | 157 | 6 | 5,804 | 951,688 | 746,582 | 419.8 |
+| | Migrated inspection | 5,013 | 5,003 | 156 | 10 | 9,710 | 1,607,524 | 0 | 384.2 |
+| | Migrated dry run | 5,013 | 5,003 | 156 | 10 | 9,710 | 1,607,524 | 0 | 371.5 |
 
 Every phase reached 64 concurrent Gets. On the larger fixture, migration
 multiplies the Gets of an inspection by 4.3 but its wall time by 1.5. By
@@ -328,7 +332,8 @@ The costs a later change could reduce, and what each would give up:
   their snapshot's partition prefix with its reference. It would also stop
   verifying what the data keys show: inspection reports a data object under
   a snapshot that no manifest names as an orphan, so a metadata-only
-  listing would report no orphans. That too would be a lighter operation,
+  listing would report no orphaned data objects. It would still report an
+  orphaned reference, because it would list references. That too would be a lighter operation,
   not an equivalent `VerifyDataset`.
 
 ## Benchmark inventory
