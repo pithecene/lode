@@ -23,7 +23,7 @@ before Lode receives the v1.0 tag.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
 - **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8). §3's "no Dataset API changes" and §1's "option surface has not expanded since v0.9.1" fail as worded.
-- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29 and restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2).
+- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2).
 - **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
 
