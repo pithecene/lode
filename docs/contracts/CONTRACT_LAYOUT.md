@@ -100,9 +100,15 @@ Auxiliary control paths on every dataset layout (`<dataset dir>` is
   Hive commits persisted duplicate `manifest.json` copies under each touched
   partition's `segments/<snapshot>/manifest.json` after the canonical manifest;
   readers accept both forms.
-- Pre-`1.3.0` writer binaries do not re-read dataset settings once opened and
-  MUST be operationally excluded before migrating an existing dataset in place
-  (or the dataset MUST be migrated into a new namespace). If an unstopped
+- Pre-`1.3.0` writer and maintenance binaries do not re-read dataset settings
+  once opened, and operators cannot rely on them to refuse a format `1.3.0`
+  manifest. A format
+  `1.3.0` writer commits format `1.3.0` on its first write to an existing
+  dataset, before any migration. Every pre-`1.3.0` process that can mutate a
+  dataset, writer or maintenance, MUST be operationally excluded before the
+  earlier of the dataset's first format `1.3.0` commit and its in-place
+  migration. Where exclusion cannot be guaranteed, the old dataset MUST stay
+  untouched and new commits MUST go to a new namespace. If an unstopped
   pre-`1.3.0` binary appends a commit lacking `partition_index: "complete"`
   onto a dataset that already holds `index-complete.json`, modern readers with
   `RequireComplete: true` MUST return `ErrIndexIncomplete`, `IndexComplete`
