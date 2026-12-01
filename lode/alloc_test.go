@@ -15,11 +15,12 @@ import (
 // allocGates are the hot paths of the dataset handles on the in-memory store,
 // warm: the head is known, so no operation scans. Each byte ceiling is the
 // measured figure rounded up to the next 64 bytes, because map growth in the
-// in-memory store varies it by a few bytes. The Read ceiling allows 2 more than
-// the measured 61 for a decoder cache collision (docs/BENCHMARKS.md).
+// in-memory store varies it by a few bytes. Read measures 65 on most fixtures
+// and 67 on seed 24, where a snapshot ID collides in the decoder's string
+// cache; the ceiling holds that fixture (docs/BENCHMARKS.md).
 var allocGates = []testutil.AllocGate{
 	{Name: "Write of three records", Allocs: 68, Bytes: 7360, Setup: gateWrite},
-	{Name: "Read of three records", Allocs: 67, Bytes: 10368, Setup: gateRead},
+	{Name: "Read of three records", Allocs: 67, Bytes: 10368, Setup: gateRead, Seeds: testutil.CorpusSeeds(24)},
 	{Name: "Blob StreamWrite of one kibibyte", Allocs: 45, Bytes: 8384, Setup: gateStreamWrite},
 	{Name: "Record StreamWrite of three records", Allocs: 80, Bytes: 8320, Setup: gateStreamWriteRecords},
 	{Name: "JSONL Decode of three records", Allocs: 33, Bytes: 5568, Setup: gateDecode},
