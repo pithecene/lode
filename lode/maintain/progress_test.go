@@ -240,14 +240,30 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 		failed maintain.Phase
 		before []maintain.Phase
 	}{
-		{"promotion", func(f *testutil.FaultStore) { f.SetPutError(broken, "/segments/") }, maintain.PhasePromoteManifests,
-			[]maintain.Phase{maintain.PhaseSettleExpiries}},
-		{"backfill", func(f *testutil.FaultStore) { f.SetPutError(broken, "/reference") }, maintain.PhaseBackfillReferences,
-			[]maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests}},
-		{"activation", func(f *testutil.FaultStore) { f.SetCASError(broken) }, maintain.PhaseActivation,
-			[]maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences}},
-		{"marker", func(f *testutil.FaultStore) { f.SetPutError(broken, "index-complete.json") }, maintain.PhaseIndexMarker,
-			[]maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences, maintain.PhaseActivation}},
+		{
+			name:   "promotion",
+			inject: func(f *testutil.FaultStore) { f.SetPutError(broken, "/segments/") },
+			failed: maintain.PhasePromoteManifests,
+			before: []maintain.Phase{maintain.PhaseSettleExpiries},
+		},
+		{
+			name:   "backfill",
+			inject: func(f *testutil.FaultStore) { f.SetPutError(broken, "/reference") },
+			failed: maintain.PhaseBackfillReferences,
+			before: []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests},
+		},
+		{
+			name:   "activation",
+			inject: func(f *testutil.FaultStore) { f.SetCASError(broken) },
+			failed: maintain.PhaseActivation,
+			before: []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences},
+		},
+		{
+			name:   "marker",
+			inject: func(f *testutil.FaultStore) { f.SetPutError(broken, "index-complete.json") },
+			failed: maintain.PhaseIndexMarker,
+			before: []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences, maintain.PhaseActivation},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
