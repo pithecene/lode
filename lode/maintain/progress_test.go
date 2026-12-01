@@ -429,23 +429,25 @@ func TestWithProgress_RejectsNilAndRecoverHeadBeforeOpeningTheStore(t *testing.T
 	}
 }
 
-// buildProgressFixture is the progress budget fixture with one expiry
-// interrupted: the tombstone's first data object is written back, so the
-// migration has an expiry to settle.
+// buildProgressFixture is the progress budget fixture with two expiries
+// interrupted: each tombstone's first data object is written back, so the
+// migration has two expiries to settle.
 func buildProgressFixture(t *testing.T) budgetFixture {
 	t.Helper()
 	fx := buildBudgetFixture(t, progressSpec)
 	keys, err := fx.store.List(t.Context(), budgetGrammar.TombstonesPrefix(budgetDataset))
-	if err != nil || len(keys) == 0 {
+	if err != nil || len(keys) < 2 {
 		t.Fatalf("fixture tombstones: %v, %v", keys, err)
 	}
-	var tomb struct {
-		Objects []lode.ObjectRef `json:"objects"`
+	for _, key := range keys[:2] {
+		var tomb struct {
+			Objects []lode.ObjectRef `json:"objects"`
+		}
+		if err := json.Unmarshal(readRaw(t, fx.store, key), &tomb); err != nil || len(tomb.Objects) == 0 {
+			t.Fatalf("decode tombstone %s: %v", key, err)
+		}
+		mustPut(t, fx.store, tomb.Objects[0].Path, "{}\n")
 	}
-	if err := json.Unmarshal(readRaw(t, fx.store, keys[0]), &tomb); err != nil || len(tomb.Objects) == 0 {
-		t.Fatalf("decode tombstone %s: %v", keys[0], err)
-	}
-	mustPut(t, fx.store, tomb.Objects[0].Path, "{}\n")
 	return fx
 }
 
@@ -499,7 +501,134 @@ func TestMigrateIndexFirst_ProgressFlushesTheLastCreationBelowTheStride(t *testi
 		t.Fatal(err)
 	}
 	last := lastCounts(t, log.all())[maintain.StepBackfilledReferences]
-	if rep.BackfilledReferences < 101 || last.Total != rep.BackfilledReferences || last.Done != 1 {
-		t.Fatalf("backfill reported %d of %d, report %d; want 1 created of at least 101", last.Done, last.Total, rep.BackfilledReferences)
+	const want = 60 * 2 // snapshots times partitions, none with a reference
+	if rep.BackfilledReferences != want || last.Total != want || last.Done != 1 {
+		t.Fatalf("backfill reported %d of %d, report %d; want 1 of %d, report %d", last.Done, last.Total, rep.BackfilledReferences, want, want)
+	}
+}
+
+// A dry run canceled by the callback of a count, with no store call left to
+// surface it, ends canceled: at the first settled snapshot it settles no
+// other, and at the planned marker the marker phase never completes.
+func TestMigrateIndexFirst_DryRunCanceledOnACount(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		step  maintain.Step
+		phase maintain.Phase
+	}{
+		{"first settled snapshot", maintain.StepSettledSnapshots, maintain.PhaseSettleExpiries},
+		{"planned marker", maintain.StepIndexMarkerWrite, maintain.PhaseIndexMarker},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildProgressFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var log progressLog
+			observe := func(e maintain.ProgressEvent) {
+				log.record(e)
+				if e.Kind == maintain.EventProgress && e.Step == tc.step && e.Done == 1 {
+					cancel()
+				}
+			}
+			rep, err := maintain.MigrateIndexFirst(ctx, lode.Use[lode.Store](fx.store), budgetDataset, maintain.WithDryRun(), maintain.WithProgress(observe))
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("MigrateIndexFirst = %v, want context.Canceled", err)
+			}
+			events := log.all()
+			assertLastEventCarries(t, events, maintain.StatusCanceled, err)
+			if slices.Contains(boundaries(events), "finish "+string(tc.phase)) {
+				t.Fatalf("the canceled %s phase reported completion", tc.phase)
+			}
+			if tc.step == maintain.StepSettledSnapshots && (len(rep.SettledSnapshots) != 1 || lastCounts(t, events)[tc.step].Done != 1) {
+				t.Fatalf("settled %v after canceling at the first, want one", rep.SettledSnapshots)
+			}
+		})
+	}
+}
+
+// A dry-run repair of a migrated dataset that kept its marker plans the marker
+// phase, as the live run executes it, but counts no marker to create.
+func TestMigrateIndexFirst_DryRunCountsNoMarkerAlreadyPresent(t *testing.T) {
+	t.Parallel()
+	fx := buildBudgetFixture(t, budgetSpec{Snapshots: 4, Partitions: 2})
+	factory := lode.Use[lode.Store](fx.store)
+	if _, err := maintain.MigrateIndexFirst(t.Context(), factory, budgetDataset); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := fx.store.List(t.Context(), budgetGrammar.DatasetPrefix(budgetDataset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := slices.IndexFunc(refs, func(k string) bool { return strings.HasSuffix(k, "/reference") })
+	if idx < 0 {
+		t.Fatal("migrated fixture holds no reference")
+	}
+	mustDeleteAll(t, fx.store, refs[idx])
+	var log progressLog
+	if _, err := maintain.MigrateIndexFirst(t.Context(), factory, budgetDataset, maintain.WithDryRun(), maintain.WithProgress(log.record)); err != nil {
+		t.Fatal(err)
+	}
+	events := log.all()
+	marker := lastCounts(t, events)[maintain.StepIndexMarkerWrite]
+	if !slices.Contains(boundaries(events), "finish "+string(maintain.PhaseIndexMarker)) || marker.Done != 0 || marker.Total != 1 {
+		t.Fatalf("marker phase ended at %+v, want finished with 0 of 1", marker)
+	}
+}
+
+// failingBackfillStore fails the n-th reference Put, or the n-th liveness
+// check of a canonical manifest, as a fault after earlier writes.
+type failingBackfillStore struct {
+	lode.Store
+	failPut, failExists int64
+	puts, exists        atomic.Int64
+	err                 error
+}
+
+func (s *failingBackfillStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if strings.HasSuffix(key, "/reference") && s.puts.Add(1) == s.failPut {
+		return s.err
+	}
+	return s.Store.Put(ctx, key, r)
+}
+
+func (s *failingBackfillStore) Exists(ctx context.Context, key string) (bool, error) {
+	if strings.HasSuffix(key, "/manifest.json") && s.exists.Add(1) == s.failExists {
+		return false, s.err
+	}
+	return s.Store.Exists(ctx, key)
+}
+
+// A batch of two references that fails keeps counting what it created: one
+// when the second Put fails, two when the liveness check after both fails.
+func TestMigrateIndexFirst_ProgressKeepsCreationsOfAFailedBatch(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("injected backfill failure")
+	cases := []struct {
+		name    string
+		store   func(lode.Store) *failingBackfillStore
+		created int
+	}{
+		{"second put fails", func(s lode.Store) *failingBackfillStore {
+			return &failingBackfillStore{Store: s, failPut: 2, err: broken}
+		}, 1},
+		{"liveness check after both fails", func(s lode.Store) *failingBackfillStore {
+			return &failingBackfillStore{Store: s, failExists: 2, err: broken}
+		}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildBudgetFixture(t, budgetSpec{Snapshots: 1, Partitions: 2})
+			var log progressLog
+			_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](tc.store(fx.store)), budgetDataset,
+				maintain.WithMaxConcurrency(1), maintain.WithProgress(log.record))
+			if !errors.Is(err, broken) {
+				t.Fatalf("MigrateIndexFirst = %v, want the injected failure", err)
+			}
+			if got := lastCounts(t, log.all())[maintain.StepBackfilledReferences]; got.Done != tc.created || got.Total != 2 {
+				t.Fatalf("backfill reported %d of %d, want %d of 2", got.Done, got.Total, tc.created)
+			}
+		})
 	}
 }

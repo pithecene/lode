@@ -375,7 +375,8 @@ func writeFencedBatch[T any](
 	}
 	stillOk, err := b.live(ctx)
 	if err != nil {
-		return 0, 0, err
+		// No cleanup ran, so the objects this call created remain.
+		return 0, created, err
 	}
 	if !stillOk {
 		for _, k := range writtenKeys {
@@ -845,8 +846,9 @@ func plannedPhase(ctx context.Context, cfg config, phase Phase, step Step, creat
 	if creates {
 		cfg.reporter.Advance(1)
 	}
-	cfg.reporter.EndPhase()
-	return nil
+	// The count's callback can cancel too, so the phase completes only if the
+	// context is still live after it.
+	return endPhaseOn(ctx, cfg, nil)
 }
 
 func writeMarkerPhase(ctx context.Context, store lode.Store, inv *datasetscan.Inventory, cfg config, through lode.SnapshotID) error {

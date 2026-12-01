@@ -38,10 +38,10 @@ const (
 // Step names the unit that a progress count measures within a phase.
 type Step string
 
-// Steps of MigrateIndexFirst. The scan's steps count completed scan
-// operations, StepSettledSnapshots counts snapshots, and the writing steps
-// count objects this call created, or in a dry run would create, against a
-// planned total.
+// Steps of MigrateIndexFirst. StepListedKeys counts store keys, the scan's
+// other steps count completed scan operations, StepSettledSnapshots counts
+// snapshots, and the writing steps count objects this call created, or in a
+// dry run would create, against a planned total.
 const (
 	StepHeadPointer           Step = Step(datasetscan.StepHeadPointer)
 	StepListedKeys            Step = Step(datasetscan.StepListedKeys)
@@ -101,8 +101,9 @@ type ProgressEvent struct {
 	Kind  EventKind
 	Phase Phase
 	// Step and Done are set on EventProgress. Done counts the unit that Step
-	// names: the scan operations completed for the scan's steps (a lookup that
-	// finds no object, or a head already in the inventory, still counts),
+	// names: store keys for StepListedKeys, the scan operations completed for
+	// the scan's other steps (a lookup that finds no object, or a head already
+	// in the inventory, still counts),
 	// snapshots for StepSettledSnapshots, and objects this call created for
 	// the writing steps. An object already present with the same bytes, or a batch that a
 	// concurrent expiry or removal makes moot, creates nothing, so a writing
