@@ -16,13 +16,15 @@ before Lode receives the v1.0 tag.
 
 ---
 
-## Current Assessment (2026-11-29)
+## Current Assessment (2026-11-30)
 
-- **Releases:** Quarry v0.20.2 pins Lode v0.18.5. Both released on 2026-11-25. Lode v0.19.0 releases on 2026-11-29. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
+- **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
+- **Consumer evidence (private-A, 2026-11):** The migration completed, its structural verification reported zero issues and zero missing partition references, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
 - **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.3.0` reads `1.0.0`, `1.1.0`, and `1.2.0` datasets with standard internal names.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
-- **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8). §3's "no Dataset API changes" and §1's "option surface has not expanded since v0.9.1" fail as worded.
+- **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8).
+- **Renegotiated (2026-11-30):** The owner replaced §1's option-surface criterion, which counted from v0.9.1, with a four-week window, and §3's "no Dataset API changes" with a criterion bounded by the qualifying integration's observation period. Neither criterion passes on that change.
 - **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2).
 - **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
@@ -49,9 +51,9 @@ instead of by number.
 
 - **Integration date:** 2026-02-10
 - **Contact:** @pithecene
-- **Usage profile:** Dataset in the audited deployment. Quarry v0.20.2 also writes artifacts as Volumes.
+- **Usage profile:** Dataset in the audited deployment. Quarry v0.20.2 and later also write artifacts as Volumes.
 - **Storage backend:** AWS S3 (S3 adapter targeting Cloudflare R2)
-- **Status:** Active. Quarry v0.20.2 (2026-11-25) pins Lode v0.18.5. At the audit on 2026-10-19, the production deployment ran Quarry 0.13.4 with Lode v0.9.0 (see private-A).
+- **Status:** Active. Quarry v0.21.0 (2026-11-29) pins Lode v0.19.0. At the audit on 2026-10-19, the production deployment ran Quarry 0.13.4 with Lode v0.9.0 (see private-A).
 - **Visibility:** Public
 - **Last audited:** 2026-10-19
 
@@ -73,14 +75,27 @@ instead of by number.
 - **Integration date:** 2026-02-10 (indirect: writes through Quarry's embedded Lode)
 - **Contact:** @pithecene
 - **Usage profile:** Dataset
-- **Storage backend:** Cloudflare R2 via the S3 adapter
-- **Status:** Active production since 2026-02-07. Runs Quarry 0.13.4 with Lode v0.9.0 (CAS + retry since 2026-03-08).
+- **Storage backend:** Cloudflare R2 via the S3 adapter through the October audit. The November migration ran on another S3-compatible backend, to which the consumer had transferred the dataset (owner report, 2026-12-01).
+- **Status:** Active production since 2026-02-07. Migrated to manifest format `1.3.0` with Quarry v0.21.0 and Lode v0.19.0 (2026-11). The October audit covers Quarry 0.13.4 with Lode v0.9.0 (CAS + retry since 2026-03-08).
 - **Visibility:** Private (alias under the privacy rule)
 - **Last audited:** 2026-10-20: full-history read-only audit, [`dogfood_audit_2026-10.md`](dogfood_audit_2026-10.md)
 
 **Scale (audit, 2026-10-20):** 96,478 snapshots over 8 months, 10,858 runs,
 4.73M events persisted, 143k referenced data objects (1.78 GB), 32,830
 partitions, one dataset on R2.
+
+**Migration (consumer report, 2026-11):** The migration ran on the
+S3-compatible backend that now holds the dataset, not on the R2 store of
+the October audit. `maintain.MigrateIndexFirst` promoted 5,808 manifests and backfilled 144,158 partition references in
+7,120 s. `inspect.VerifyDataset` then reported 96,957 committed snapshots,
+zero structural issues, zero missing references, and 48,101 orphan objects,
+in 3,391 s. A five-event run that took 1,027 s to retrieve before the
+migration took about 1 s after it. An unscoped metrics query timed out at
+300 s, and the consumer stopped a prune dry run after one hour, before it
+finished. Each of those two results gives only a lower bound, a censored
+observation, and shows neither a speedup nor its absence. These figures are
+the consumer's observations, and this register holds no independent
+reproduction of them.
 
 | Criterion | Validated | Date | Notes |
 |-----------|:---------:|------|-------|
@@ -139,8 +154,9 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Evidence:** `PUBLIC_API.md` documents every exported top-level identifier of `lode`, `lode/s3`, `lode/volume`, `lode/inspect`, and `lode/maintain` and names no removed identifier. `TestEveryExportIsDocumented`, `TestEveryQualifiedNameExists`, and `TestEveryContractIsIndexedAndTypesExist` check it in lockstep with D13. (2026-11-29, lode)
   - **Issue:** none
 
-- [ ] Option surface of the v1.0-promised API has not expanded since v0.9.1 (experimental Volume, `lode/inspect`, and `lode/maintain` options excluded, D9 and D13. Freeze window reset: v0.9.1 added WithRetryObserver, and v0.9.0 added WithRetryCount/BaseDelay/MaxDelay/Jitter and ErrOptionNotValidForVolume and removed VolumeOption and WithVolumeChecksum)
-  - **Status:** Not met as worded. D12 (v0.18.0), v0.18.3 (`WithRecordedComponents()`, 2026-11-21), v0.18.6 (`ManifestListOptions.Prefetch`, 2026-11-26), and v0.19.0 (`WithMaxConcurrency` and `ManifestListOptions.RequireComplete`, 2026-11-29) expanded the option surface after v0.9.1. Read as four weeks without another option change, the window passes on 2026-12-27, and that reading needs the renegotiation that the Gate Rule requires.
+- [ ] No option added, removed, or changed in the v1.0-promised API for at least four weeks (experimental Volume, `lode/inspect`, and `lode/maintain` excluded, D9 and D13)
+  - **Status:** Time-gated. v0.19.0 added `WithMaxConcurrency` and `ManifestListOptions.RequireComplete` on 2026-11-29, so the window passes on 2026-12-27 if no option changes before then.
+  - **Renegotiated:** The owner replaced "Option surface of the v1.0-promised API has not expanded since v0.9.1" on 2026-11-30. D12 (v0.18.0), v0.18.3, v0.18.6, and v0.19.0 had expanded the option surface after v0.9.1, so the old wording could not pass. (2026-11-30, lode)
   - **Evidence:** v0.18.3 adds one public option, the dataset option `WithRecordedComponents()`. `WithChecksum` keeps its signature, and a writer or view that opens with a checksum without a name now fails. (2026-11-21, lode)
   - **Evidence:** v0.19.0 (D13) adds root option `WithMaxConcurrency` and listing field `ManifestListOptions.RequireComplete`. (2026-11-29, lode)
   - **Issue:** none
@@ -171,8 +187,9 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Issue:** none
 
 - [ ] At least one consumer reading Dataset snapshots back (round-trip) for 2+ weeks
-  - **Status:** Not met. Production reads data objects by path, which skips snapshots, and Quarry's Lode reads have no evidence of 2+ weeks of production use.
+  - **Status:** Not met. No observer has documented two weeks of production Dataset snapshot reads. At the October audit, production read data objects by path, which skips snapshots (audit F8).
   - **Evidence:** `private-A` reads its data back through Lode's on-disk path grammar, not Lode's read API (audit F8). (2026-10-20, private-A) Quarry v0.20.2 reads Dataset records through `Manifests` and `OpenDecompressed`, and no observer has documented two weeks of Quarry reading Dataset snapshots in production. (2026-11-25, quarry)
+  - **Evidence:** After the migration to format `1.3.0`, private-A retrieved one five-event run in about 1 s, against 1,027 s before. One retrieval is a smoke read, not the two weeks of downstream snapshot reads that this criterion requires. (2026-11-30, private-A)
   - **Issue:** none
 
 - [x] At least 100 Dataset snapshots committed and read with no corruption
@@ -180,8 +197,9 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Evidence:** Every manifest of 96,478 snapshots decoded, and every referenced data file downloaded with 0 missing, 0 size mismatches, 0 unparseable lines, and 0 row-count mismatches ([`dogfood_audit_2026-10.md`](dogfood_audit_2026-10.md) F1). Row counts are checkable for single-file snapshots only. (2026-10-20, private-A)
   - **Issue:** none
 
-- [ ] No Dataset API changes required to support integration
-  - **Status:** Not met as worded. The API grew additively to support the integration, so the criterion needs rewording to "no breaking changes" or acceptance that the window resets.
+- [ ] No changes to the v1.0-promised Dataset API required to support the qualifying downstream integration during its required observation period
+  - **Status:** Not met. This record holds no qualifying observation period, because no observer has documented the two weeks of downstream snapshot reads that §3's round-trip criterion requires.
+  - **Renegotiated:** The owner replaced "No Dataset API changes required to support integration" on 2026-11-30. The API had grown additively to support the integration, so the old wording could not pass. (2026-11-30, lode)
   - **Evidence:** Quarry's zstd and SHA-256 writers (quarry#424) required the dataset option `WithRecordedComponents()` (lode#419, released in v0.18.3), an addition that breaks no caller. (2026-11-21, quarry)
   - **Issue:** lode#174
 
@@ -247,7 +265,7 @@ real data. The criteria of this section remain unmet.
 ### 6. S3 Backend Verification
 
 - [ ] AWS S3 used for Dataset writes/reads during dogfooding with no adapter errors (Volume half moved to §4, D9)
-  - **Status:** Not met. Dogfooding exercises only R2, and write failures are unclassified.
+  - **Status:** Not met. Dogfooding exercises only non-AWS S3-compatible services: R2 through the October audit, and another S3-compatible backend for the November migration. Write failures are unclassified.
   - **Evidence:** Reads showed 0 errors over ~0.5M `GetObject` calls and the full listing during the audit. Quarry recorded `lode_write_failure` at 1.8% of writes since May without classification (F7), so the evidence neither rules adapter errors in nor rules them out. (2026-10-20, private-A)
   - **Issue:** none
 
@@ -312,6 +330,7 @@ real data. The criteria of this section remain unmet.
 - [ ] Zero silent data corruption in Dataset data during dogfooding (Volume half moved to §4, D9)
   - **Status:** Not met. Size, row-count, and parse checks found no corruption, but those checks cannot rule out silent corruption.
   - **Evidence:** Every referenced data file of 96,478 snapshots matches its manifest size and parses as JSONL ([`dogfood_audit_2026-10.md`](dogfood_audit_2026-10.md) F1). No file carries a checksum. (2026-10-20, private-A)
+  - **Evidence:** After the migration, `inspect.VerifyDataset` reported zero structural issues and zero missing partition references across 96,957 committed snapshots. That check reads manifests, partition references, tombstones, and the index marker, and verifies no data object checksum, so it is no evidence of checksum-backed integrity. (2026-11-30, private-A)
   - **Issue:** none
 
 - [x] Zero manifest deserialization failures on same-version data
