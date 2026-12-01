@@ -88,9 +88,19 @@ one and a half times.
 `TestAllocationGates` in `lode/alloc_test.go` and `lode/volume/alloc_test.go`
 holds each hot path of the Dataset and Volume APIs to a ceiling on the
 allocations per operation and on the bytes they allocate, measured on the
-in-memory store with the head known. Both figures are deterministic for a
-given toolchain, so the gates run in every `go test` without the race
-detector, which adds allocations of its own. The gates count the
+in-memory store with the head known. The gates run in every `go test`
+without the race detector, which adds allocations of its own. Each gate
+holds the smallest figure of ten independent samples to its ceiling, each
+sample on a freshly prepared operation. Snapshot IDs carry a random nonce,
+and `encoding/json/v2` caches decoded strings in slots chosen by the first
+and last bytes of each string, so the number of decoded IDs that collide in
+that cache varies from one fixture to the next. The Volume Commit gate
+decodes a manifest that grows with every commit, and over 100 runs of one
+build its single-sample figure ranged from 90 to 104 allocations against a
+ceiling of 105. On the Windows runner a single sample reached 107 and 108.
+Over 20 runs the smallest of ten samples ranged from 89 to 95. A change that
+allocates more raises every sample, the smallest included, so the minimum
+still catches it. The gates count the
 allocations of the whole test binary, so each measurement starts after a
 garbage collection; a collection that earlier tests leave pending would
 otherwise add to a figure. No collection runs during a measurement either.
@@ -117,13 +127,13 @@ figures in the other sections were measured with Go 1.25.
 
 | Gate | Allocations | Bytes |
 |------|------------:|------:|
-| Write of three records | 66 | 7,232 |
+| Write of three records | 68 | 7,360 |
 | Read of three records | 67 | 10,368 |
-| Blob StreamWrite of one kibibyte | 43 | 8,256 |
-| Record StreamWrite of three records | 78 | 8,192 |
-| JSONL Decode of three records | 33 | 5,504 |
-| Volume ReadAt within one of ten blocks | 41 | 10,816 |
-| Volume Commit of one block onto a small volume | 135 | 252,032 |
+| Blob StreamWrite of one kibibyte | 45 | 8,384 |
+| Record StreamWrite of three records | 80 | 8,320 |
+| JSONL Decode of three records | 33 | 5,568 |
+| Volume ReadAt within one of ten blocks | 36 | 10,816 |
+| Volume Commit of one block onto a small volume | 105 | 284,160 |
 
 A change that exceeds a ceiling fails the test and must justify the increase
 in its pull request before the ceiling is raised. A change that reduces a
