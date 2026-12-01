@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/testutil"
 	"github.com/pithecene/lode/lode"
 	"github.com/pithecene/lode/lode/inspect"
@@ -636,12 +637,14 @@ func TestMigrateIndexFirst_ProgressKeepsCreationsOfAFailedBatch(t *testing.T) {
 	}
 }
 
-// markerFenceStore fails the latest-pointer read that follows the index
-// marker's Put, so the marker is written but its fence check fails.
+// markerFenceStore answers the latest-pointer read that follows the index
+// marker's Put with err, or, when removed is set, with the pointer of a
+// removed dataset.
 type markerFenceStore struct {
 	lode.Store
-	armed atomic.Bool
-	err   error
+	armed   atomic.Bool
+	err     error
+	removed bool
 }
 
 func (s *markerFenceStore) Put(ctx context.Context, key string, r io.Reader) error {
@@ -656,29 +659,51 @@ func (s *markerFenceStore) Put(ctx context.Context, key string, r io.Reader) err
 
 func (s *markerFenceStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if s.armed.Load() && key == budgetGrammar.LatestPointerPath(budgetDataset) {
+		if s.removed {
+			return io.NopCloser(strings.NewReader(history.RemovedPointer)), nil
+		}
 		return nil, s.err
 	}
 	return s.Store.Get(ctx, key)
 }
 
 // A marker written before its fence read failed stays in storage, so it
-// counts, and the marker phase reports no completion.
-func TestMigrateIndexFirst_ProgressCountsAMarkerWhoseFenceReadFails(t *testing.T) {
+// counts; a marker the fence finds removed is deleted, so it does not. Either
+// way the marker phase reports no completion and the finish fails.
+func TestMigrateIndexFirst_ProgressOfAMarkerWhoseFenceFails(t *testing.T) {
 	t.Parallel()
-	fx := buildBudgetFixture(t, budgetSpec{Snapshots: 2, Partitions: 1})
 	broken := errors.New("injected pointer read failure")
-	store := &markerFenceStore{Store: fx.store, err: broken}
-	var log progressLog
-	_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithProgress(log.record))
-	if !errors.Is(err, broken) {
-		t.Fatalf("MigrateIndexFirst = %v, want the injected failure", err)
+	cases := []struct {
+		name    string
+		removed bool
+		want    error
+		created int
+	}{
+		{"fence read fails", false, broken, 1},
+		{"fence finds the dataset removed", true, lode.ErrRemoved, 0},
 	}
-	events := log.all()
-	if got := lastCounts(t, events)[maintain.StepIndexMarkerWrite]; got.Done != 1 || got.Total != 1 {
-		t.Fatalf("marker count %d of %d, want 1 of 1", got.Done, got.Total)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildBudgetFixture(t, budgetSpec{Snapshots: 2, Partitions: 1})
+			store := &markerFenceStore{Store: fx.store, err: broken, removed: tc.removed}
+			var log progressLog
+			_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithProgress(log.record))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("MigrateIndexFirst = %v, want %v", err, tc.want)
+			}
+			events := log.all()
+			if got := lastCounts(t, events)[maintain.StepIndexMarkerWrite]; got.Done != tc.created || got.Total != 1 {
+				t.Fatalf("marker count %d of %d, want %d of 1", got.Done, got.Total, tc.created)
+			}
+			if slices.Contains(boundaries(events), "finish "+string(maintain.PhaseIndexMarker)) {
+				t.Fatal("the marker phase reported completion after its fence failed")
+			}
+			assertLastEventCarries(t, events, maintain.StatusFailed, err)
+			present, eErr := fx.store.Exists(t.Context(), budgetGrammar.IndexCompletePath(budgetDataset))
+			if eErr != nil || present != (tc.created == 1) {
+				t.Fatalf("marker present = %t (%v), want %t", present, eErr, tc.created == 1)
+			}
+		})
 	}
-	if slices.Contains(boundaries(events), "finish "+string(maintain.PhaseIndexMarker)) {
-		t.Fatal("the marker phase reported completion after its fence read failed")
-	}
-	assertLastEventCarries(t, events, maintain.StatusFailed, err)
 }
+
