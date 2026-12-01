@@ -819,17 +819,19 @@ func writeIndexCompleteMarker(
 }
 
 // countedPhase runs one unit of work as its own phase, counting it when the
-// work reports that it wrote. Its completion is not gated on the context:
-// once the work returns without error its write has happened.
+// work reports that it wrote. A write that a later check failed still counts,
+// unless a dataset removal deleted it, and the phase then reports no
+// completion. Completion is not gated on the context: once the work returns
+// without error its write has happened.
 func countedPhase(cfg config, phase Phase, step Step, work func() (bool, error)) error {
 	cfg.reporter.BeginPhase(datasetscan.Phase(phase))
 	cfg.reporter.BeginStep(datasetscan.Step(step), 1)
 	wrote, err := work()
+	if wrote && !errors.Is(err, lode.ErrRemoved) {
+		cfg.reporter.Advance(1)
+	}
 	if err != nil {
 		return err
-	}
-	if wrote {
-		cfg.reporter.Advance(1)
 	}
 	cfg.reporter.EndPhase()
 	return nil

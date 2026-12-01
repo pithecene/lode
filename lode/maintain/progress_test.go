@@ -635,3 +635,50 @@ func TestMigrateIndexFirst_ProgressKeepsCreationsOfAFailedBatch(t *testing.T) {
 		})
 	}
 }
+
+// markerFenceStore fails the latest-pointer read that follows the index
+// marker's Put, so the marker is written but its fence check fails.
+type markerFenceStore struct {
+	lode.Store
+	armed atomic.Bool
+	err   error
+}
+
+func (s *markerFenceStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if err := s.Store.Put(ctx, key, r); err != nil {
+		return err
+	}
+	if strings.HasSuffix(key, "index-complete.json") {
+		s.armed.Store(true)
+	}
+	return nil
+}
+
+func (s *markerFenceStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if s.armed.Load() && key == budgetGrammar.LatestPointerPath(budgetDataset) {
+		return nil, s.err
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// A marker written before its fence read failed stays in storage, so it
+// counts, and the marker phase reports no completion.
+func TestMigrateIndexFirst_ProgressCountsAMarkerWhoseFenceReadFails(t *testing.T) {
+	t.Parallel()
+	fx := buildBudgetFixture(t, budgetSpec{Snapshots: 2, Partitions: 1})
+	broken := errors.New("injected pointer read failure")
+	store := &markerFenceStore{Store: fx.store, err: broken}
+	var log progressLog
+	_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithProgress(log.record))
+	if !errors.Is(err, broken) {
+		t.Fatalf("MigrateIndexFirst = %v, want the injected failure", err)
+	}
+	events := log.all()
+	if got := lastCounts(t, events)[maintain.StepIndexMarkerWrite]; got.Done != 1 || got.Total != 1 {
+		t.Fatalf("marker count %d of %d, want 1 of 1", got.Done, got.Total)
+	}
+	if slices.Contains(boundaries(events), "finish "+string(maintain.PhaseIndexMarker)) {
+		t.Fatal("the marker phase reported completion after its fence read failed")
+	}
+	assertLastEventCarries(t, events, maintain.StatusFailed, err)
+}
