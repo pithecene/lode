@@ -1,8 +1,6 @@
 package inspect
 
 import (
-	"context"
-	"errors"
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetscan"
@@ -132,7 +130,7 @@ func newReporter(fn func(ProgressEvent)) *datasetscan.Reporter {
 
 func publicEvent(e datasetscan.Event) ProgressEvent {
 	out := ProgressEvent{
-		Kind:    eventKinds[e.Kind],
+		Kind:    EventKind(e.Kind.Name()),
 		Phase:   Phase(e.Phase),
 		Step:    Step(e.Step),
 		Done:    e.Done,
@@ -140,25 +138,7 @@ func publicEvent(e datasetscan.Event) ProgressEvent {
 		Elapsed: e.Elapsed,
 	}
 	if e.Kind == datasetscan.EventFinished {
-		out.Status, out.Err = finishedStatus(e.Err), e.Err
+		out.Status, out.Err = Status(datasetscan.Outcome(e.Err)), e.Err
 	}
 	return out
-}
-
-var eventKinds = map[datasetscan.EventKind]EventKind{
-	datasetscan.EventPhaseStarted:  EventPhaseStarted,
-	datasetscan.EventProgress:      EventProgress,
-	datasetscan.EventPhaseFinished: EventPhaseFinished,
-	datasetscan.EventFinished:      EventFinished,
-}
-
-func finishedStatus(err error) Status {
-	switch {
-	case err == nil:
-		return StatusCompleted
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return StatusCanceled
-	default:
-		return StatusFailed
-	}
 }

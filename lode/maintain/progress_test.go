@@ -2,6 +2,7 @@ package maintain_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"reflect"
@@ -110,7 +111,7 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := buildBudgetFixture(t, progressSpec)
+			fx := buildProgressFixture(t)
 			plainStore, observedStore := cloneStore(t, fx.store), cloneStore(t, fx.store)
 			opts := []maintain.Option{maintain.WithMaxConcurrency(4)}
 			if tc.dryRun {
@@ -197,7 +198,7 @@ func assertSameInspection(t *testing.T, a, b lode.Store) {
 // a dataset that lost only its marker reports only the marker write.
 func TestMigrateIndexFirst_ProgressOfNoOpAndMarkerOnlyRuns(t *testing.T) {
 	t.Parallel()
-	fx := buildBudgetFixture(t, progressSpec)
+	fx := buildProgressFixture(t)
 	factory := lode.Use[lode.Store](fx.store)
 	if _, err := maintain.MigrateIndexFirst(t.Context(), factory, budgetDataset); err != nil {
 		t.Fatal(err)
@@ -250,7 +251,7 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := buildBudgetFixture(t, progressSpec)
+			fx := buildProgressFixture(t)
 			faults := testutil.NewFaultStore(fx.store)
 			tc.inject(faults)
 			var log progressLog
@@ -270,7 +271,7 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 // writes counted and neither the backfill nor the call reported complete.
 func TestMigrateIndexFirst_ProgressOfACancellation(t *testing.T) {
 	t.Parallel()
-	fx := buildBudgetFixture(t, progressSpec)
+	fx := buildProgressFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var log progressLog
@@ -309,4 +310,24 @@ func TestWithProgress_RejectsNilAndRecoverHead(t *testing.T) {
 	if len(log.all()) != 0 {
 		t.Fatal("a refused option reported progress")
 	}
+}
+
+// buildProgressFixture is the progress budget fixture with one expiry
+// interrupted: the tombstone's first data object is written back, so the
+// migration has an expiry to settle.
+func buildProgressFixture(t *testing.T) budgetFixture {
+	t.Helper()
+	fx := buildBudgetFixture(t, progressSpec)
+	keys, err := fx.store.List(t.Context(), budgetGrammar.TombstonesPrefix(budgetDataset))
+	if err != nil || len(keys) == 0 {
+		t.Fatalf("fixture tombstones: %v, %v", keys, err)
+	}
+	var tomb struct {
+		Objects []lode.ObjectRef `json:"objects"`
+	}
+	if err := json.Unmarshal(readRaw(t, fx.store, keys[0]), &tomb); err != nil || len(tomb.Objects) == 0 {
+		t.Fatalf("decode tombstone %s: %v", keys[0], err)
+	}
+	mustPut(t, fx.store, tomb.Objects[0].Path, "{}\n")
+	return fx
 }
