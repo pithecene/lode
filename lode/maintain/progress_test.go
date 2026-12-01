@@ -621,10 +621,13 @@ func TestMigrateIndexFirst_ProgressKeepsCreationsOfAFailedBatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildBudgetFixture(t, budgetSpec{Snapshots: 1, Partitions: 2})
 			var log progressLog
-			_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](tc.store(fx.store)), budgetDataset,
+			rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](tc.store(fx.store)), budgetDataset,
 				maintain.WithMaxConcurrency(1), maintain.WithProgress(log.record))
 			if !errors.Is(err, broken) {
 				t.Fatalf("MigrateIndexFirst = %v, want the injected failure", err)
+			}
+			if rep.BackfilledReferences != 0 {
+				t.Fatalf("report counts %d references from a batch that never completed, want 0", rep.BackfilledReferences)
 			}
 			if got := lastCounts(t, log.all())[maintain.StepBackfilledReferences]; got.Done != tc.created || got.Total != 2 {
 				t.Fatalf("backfill reported %d of %d, want %d of 2", got.Done, got.Total, tc.created)
