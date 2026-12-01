@@ -173,7 +173,9 @@ func ScanWithProgress(
 	if !hasPointer && len(keys) == 0 {
 		return nil, fmt.Errorf("lode: dataset %s: %w", id, lode.ErrNotFound)
 	}
-	progress.EndPhase()
+	if err := endPhase(ctx, progress); err != nil {
+		return nil, err
+	}
 	g := detectGrammar(flat, string(id), keys)
 	inv := &Inventory{
 		DatasetID:          id,
@@ -253,7 +255,9 @@ func (inv *Inventory) collect(ctx context.Context, store lode.ObjectStore, keys 
 	if err := errors.Join(inv.loadPreCanonical(ctx, store, partManifests), inv.checkIndexMarker(ctx, store)); err != nil {
 		return err
 	}
-	inv.progress.EndPhase()
+	if err := endPhase(ctx, inv.progress); err != nil {
+		return err
+	}
 	return inv.finishCollect(ctx, store, keys, hasPointer)
 }
 
@@ -270,7 +274,17 @@ func (inv *Inventory) finishCollect(ctx context.Context, store lode.ObjectStore,
 	}
 	inv.computeCompletenessAndOrphans(keys, contradicted)
 	inv.checkProtocolRegression()
-	inv.progress.EndPhase()
+	return endPhase(ctx, inv.progress)
+}
+
+// endPhase reports the current phase complete, unless ctx has ended: a phase
+// whose last step made no store call would otherwise report a completion
+// after a cancellation.
+func endPhase(ctx context.Context, progress *Reporter) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	progress.EndPhase()
 	return nil
 }
 
@@ -637,7 +651,7 @@ func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID,
 
 func (inv *Inventory) verifyTombstoneCopies(ctx context.Context, store lode.ObjectStore) (map[lode.SnapshotID]struct{}, error) {
 	contradicted := make(map[lode.SnapshotID]struct{})
-	inv.progress.BeginStep(StepTombstoneCopies, len(inv.Tombstones))
+	inv.progress.BeginStep(StepTombstonesChecked, len(inv.Tombstones))
 	for id, t := range inv.Tombstones {
 		bad, err := inv.tombstoneContradicted(ctx, store, id, t)
 		if cErr := inv.counted(err); cErr != nil {

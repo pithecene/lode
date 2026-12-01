@@ -2,6 +2,8 @@ package datasetscan
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -92,5 +94,34 @@ func TestReporter_BoundHoldsForAnyTotal(t *testing.T) {
 		if progress > 1+progressEventsPerStep {
 			t.Errorf("total %d reported %d progress events, more than %d", total, progress, 1+progressEventsPerStep)
 		}
+	}
+}
+
+// Concurrent Advance calls never run the callback twice at once. The guard
+// sits outside any lock of the callback's own, so an overlap fails the test.
+func TestReporter_SerializesCallbacksAcrossWorkers(t *testing.T) {
+	t.Parallel()
+	var inFlight, overlaps, calls atomic.Int64
+	r := NewReporter(func(Event) {
+		if inFlight.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		calls.Add(1)
+		time.Sleep(50 * time.Microsecond) // widen the window an overlap needs
+		inFlight.Add(-1)
+	}, time.Now())
+	const workers, perWorker = 16, 200
+	r.BeginStep(StepMetadataObjects, workers*perWorker)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range perWorker {
+				r.Advance(1)
+			}
+		})
+	}
+	wg.Wait()
+	if overlaps.Load() != 0 {
+		t.Fatalf("%d callbacks overlapped another of %d", overlaps.Load(), calls.Load())
 	}
 }

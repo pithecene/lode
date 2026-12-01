@@ -28,7 +28,7 @@ const (
 	StepPreCanonicalManifests Step = "pre-canonical-manifests"
 	StepIndexMarker           Step = "index-marker"
 	StepHeadResolution        Step = "head-resolution"
-	StepTombstoneCopies       Step = "tombstone-copies"
+	StepTombstonesChecked     Step = "tombstones-checked"
 )
 
 // EventKind classifies a progress event.

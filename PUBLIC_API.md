@@ -315,7 +315,7 @@ error reports no event.
   `inspect.StepListedKeys` (store keys, reported before and after the
   listing returns), `inspect.StepMetadataObjects`,
   `inspect.StepPreCanonicalManifests`, `inspect.StepIndexMarker`,
-  `inspect.StepHeadResolution`, and `inspect.StepTombstoneCopies`. A count
+  `inspect.StepHeadResolution`, and `inspect.StepTombstonesChecked`. A count
   advances in increments of about a hundredth of its total, and
   `inspect.UnknownTotal` marks a total not yet known.
 - `inspect.Status` on `EventFinished`: `inspect.StatusCompleted`,

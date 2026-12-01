@@ -46,9 +46,9 @@ const (
 	// StepHeadResolution counts the resolution of the head pointer's state
 	// (total 1).
 	StepHeadResolution Step = Step(datasetscan.StepHeadResolution)
-	// StepTombstoneCopies counts the tombstones checked against the manifest
-	// copies they expire.
-	StepTombstoneCopies Step = Step(datasetscan.StepTombstoneCopies)
+	// StepTombstonesChecked counts tombstones checked against the manifests
+	// they expire. One tombstone may need several manifest reads, or none.
+	StepTombstonesChecked Step = Step(datasetscan.StepTombstonesChecked)
 )
 
 // EventKind classifies a ProgressEvent.

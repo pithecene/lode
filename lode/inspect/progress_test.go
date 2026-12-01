@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,7 +39,7 @@ func (l *eventLog) all() []inspect.ProgressEvent {
 // seedProgressFixture writes a Hive dataset of n snapshots, then turns the
 // first into a pre-canonical 1.2.0 snapshot and leaves an incomplete expiry
 // of the second, so every step of the scan has work.
-func seedProgressFixture(t *testing.T, n int) lode.Store {
+func seedProgressFixture(t *testing.T, n int) (lode.Store, lode.SnapshotID) {
 	t.Helper()
 	days := make([]string, n)
 	for i := range days {
@@ -54,7 +56,7 @@ func seedProgressFixture(t *testing.T, n int) lode.Store {
 	if err := store.Delete(t.Context(), "datasets/events/segments/"+string(exp.ID)+"/manifest.json"); err != nil {
 		t.Fatal(err)
 	}
-	return store
+	return store, exp.ID
 }
 
 func TestWithProgress_RejectsNilCallbackBeforeOpeningTheStore(t *testing.T) {
@@ -75,7 +77,7 @@ func TestWithProgress_RejectsNilCallbackBeforeOpeningTheStore(t *testing.T) {
 
 func TestWithProgress_ReportsEveryPhaseWithoutChangingTheReportOrRequests(t *testing.T) {
 	t.Parallel()
-	store := seedProgressFixture(t, 240)
+	store, _ := seedProgressFixture(t, 240)
 	meter := testutil.NewRequestMeter(rangeStore(t, store))
 	factory := lode.Use[lode.ObjectStore](meter)
 
@@ -102,26 +104,22 @@ func TestWithProgress_ReportsEveryPhaseWithoutChangingTheReportOrRequests(t *tes
 	events := log.all()
 	steps := checkEventSequence(t, events)
 	assertFinished(t, events, inspect.StatusCompleted, nil)
-	for _, p := range []inspect.Phase{inspect.PhaseDiscovery, inspect.PhaseMetadata, inspect.PhaseReconciliation} {
-		if !hasPhaseEvent(events, inspect.EventPhaseFinished, p) {
-			t.Errorf("phase %s reported no EventPhaseFinished", p)
-		}
-	}
+	assertBoundaries(t, events, inspect.PhaseDiscovery, inspect.PhaseMetadata, inspect.PhaseReconciliation)
 	wantTotals := map[inspect.Step]int{
 		inspect.StepHeadPointer:           1,
 		inspect.StepListedKeys:            int(observedStats.ListedKeys),
 		inspect.StepPreCanonicalManifests: 1,
 		inspect.StepIndexMarker:           1,
 		inspect.StepHeadResolution:        1,
-		inspect.StepTombstoneCopies:       observed.Tombstones,
+		inspect.StepTombstonesChecked:     observed.Tombstones,
 	}
 	for step, want := range wantTotals {
 		if got := steps[step]; got.Done != want || got.Total != want {
 			t.Errorf("step %s ended at %d of %d, want %d of %d", step, got.Done, got.Total, want, want)
 		}
 	}
-	if got := steps[inspect.StepMetadataObjects]; got.Done != got.Total || got.Total <= observed.CommittedSnapshots {
-		t.Errorf("metadata objects ended at %d of %d, want a whole count above the %d committed snapshots", got.Done, got.Total, observed.CommittedSnapshots)
+	if want, got := metadataObjects(t, store), steps[inspect.StepMetadataObjects]; got.Done != want || got.Total != want {
+		t.Errorf("metadata objects ended at %d of %d, want the %d tombstones, canonical manifests, and references listed", got.Done, got.Total, want)
 	}
 }
 
@@ -160,7 +158,7 @@ func TestWithProgress_ReportsTheListingBeforeTheStoreReturnsIt(t *testing.T) {
 
 func TestWithProgress_CancellationReportsNoCompletion(t *testing.T) {
 	t.Parallel()
-	store := seedProgressFixture(t, 120)
+	store, _ := seedProgressFixture(t, 120)
 	meter := testutil.NewRequestMeter(rangeStore(t, store))
 	meter.SetOnCall(func(op, _ string) {
 		if op == "Get" {
@@ -185,10 +183,6 @@ func TestWithProgress_CancellationReportsNoCompletion(t *testing.T) {
 	assertFinished(t, events, inspect.StatusCanceled, context.Canceled)
 	if hasPhaseEvent(events, inspect.EventPhaseFinished, inspect.PhaseMetadata) || hasPhaseEvent(events, inspect.EventPhaseStarted, inspect.PhaseReconciliation) {
 		t.Fatal("a canceled metadata phase reported completion or a later phase")
-	}
-	time.Sleep(20 * time.Millisecond) // a delivery outliving the call would land here
-	if got := len(log.all()); got != len(events) {
-		t.Fatalf("progress delivered %d events after VerifyDataset returned", got-len(events))
 	}
 }
 
@@ -351,4 +345,152 @@ func rangeStore(t *testing.T, store lode.Store) testutil.Store {
 		t.Fatalf("store %T does not read ranges", store)
 	}
 	return rs
+}
+
+// assertBoundaries checks that the events start and finish exactly the given
+// phases, in order, each once, then finish the call.
+func assertBoundaries(t *testing.T, events []inspect.ProgressEvent, finished ...inspect.Phase) {
+	t.Helper()
+	var want, got []string
+	for _, p := range finished {
+		want = append(want, "start "+string(p), "finish "+string(p))
+	}
+	want = append(want, "finished")
+	for _, e := range events {
+		switch e.Kind {
+		case inspect.EventPhaseStarted:
+			got = append(got, "start "+string(e.Phase))
+		case inspect.EventPhaseFinished:
+			got = append(got, "finish "+string(e.Phase))
+		case inspect.EventFinished:
+			got = append(got, "finished")
+		case inspect.EventProgress:
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("phase boundaries %v, want %v", got, want)
+	}
+}
+
+// metadataObjects counts the tombstones, canonical manifests, and partition
+// references that the dataset's listing names, independently of the scan.
+func metadataObjects(t *testing.T, store lode.Store) int {
+	t.Helper()
+	keys, err := store.List(t.Context(), "datasets/events/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, k := range keys {
+		switch {
+		case strings.HasPrefix(k, "datasets/events/expired/"),
+			strings.HasPrefix(k, "datasets/events/segments/") && strings.HasSuffix(k, "/manifest.json"),
+			strings.HasPrefix(k, "datasets/events/partitions/") && strings.HasSuffix(k, "/reference"):
+			n++
+		}
+	}
+	return n
+}
+
+// A cancellation during reconciliation, where no store call remains to
+// surface it, still ends the call canceled and without a report.
+func TestWithProgress_CancellationDuringReconciliationReportsNoCompletion(t *testing.T) {
+	t.Parallel()
+	store, _ := seedHiveDayEvents(t, "d1", "d2")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var log eventLog
+	observe := func(e inspect.ProgressEvent) {
+		log.record(e)
+		if e.Kind == inspect.EventPhaseStarted && e.Phase == inspect.PhaseReconciliation {
+			cancel()
+		}
+	}
+	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+	if !errors.Is(err, context.Canceled) || rep != nil {
+		t.Fatalf("VerifyDataset canceled in reconciliation = %v, %v; want nil, context.Canceled", rep, err)
+	}
+	events := log.all()
+	checkEventSequence(t, events)
+	assertFinished(t, events, inspect.StatusCanceled, context.Canceled)
+	if hasPhaseEvent(events, inspect.EventPhaseFinished, inspect.PhaseReconciliation) {
+		t.Fatal("a canceled reconciliation reported completion")
+	}
+}
+
+// A store failure during reconciliation finishes discovery and metadata, and
+// not reconciliation.
+func TestWithProgress_ReconciliationFailureReportsFailed(t *testing.T) {
+	t.Parallel()
+	store, expired := seedProgressFixture(t, 10)
+	faults := testutil.NewFaultStore(rangeStore(t, store))
+	broken := errors.New("injected partition manifest failure")
+	// The expired snapshot's canonical manifest is gone, so the only read of
+	// this key is the tombstone check against its partition manifest copy.
+	faults.SetGetError(broken, "partitions/day=d1/segments/"+string(expired)+"/manifest.json")
+	var log eventLog
+	_, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](faults), "events", inspect.WithProgress(log.record))
+	if !errors.Is(err, broken) {
+		t.Fatalf("VerifyDataset = %v, want the injected failure", err)
+	}
+	events := log.all()
+	checkEventSequence(t, events)
+	assertFinished(t, events, inspect.StatusFailed, broken)
+	assertBoundariesUntil(t, events, inspect.PhaseReconciliation, inspect.PhaseDiscovery, inspect.PhaseMetadata)
+}
+
+// assertBoundariesUntil checks that the events finish the given phases, then
+// start the failed phase and finish the call without finishing it.
+func assertBoundariesUntil(t *testing.T, events []inspect.ProgressEvent, failed inspect.Phase, finished ...inspect.Phase) {
+	t.Helper()
+	var want, got []string
+	for _, p := range finished {
+		want = append(want, "start "+string(p), "finish "+string(p))
+	}
+	want = append(want, "start "+string(failed), "finished")
+	for _, e := range events {
+		switch e.Kind {
+		case inspect.EventPhaseStarted:
+			got = append(got, "start "+string(e.Phase))
+		case inspect.EventPhaseFinished:
+			got = append(got, "finish "+string(e.Phase))
+		case inspect.EventFinished:
+			got = append(got, "finished")
+		case inspect.EventProgress:
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("phase boundaries %v, want %v", got, want)
+	}
+}
+
+// VerifyDataset returns only after its last callback has returned.
+func TestWithProgress_ReturnsOnlyAfterTheLastCallback(t *testing.T) {
+	t.Parallel()
+	store, _ := seedHiveDayEvents(t, "d1")
+	entered, release := make(chan struct{}), make(chan struct{})
+	var exited atomic.Bool
+	observe := func(e inspect.ProgressEvent) {
+		if e.Kind != inspect.EventFinished {
+			return
+		}
+		close(entered)
+		<-release
+		exited.Store(true)
+	}
+	returned := make(chan bool, 1)
+	go func() {
+		_, err := inspect.VerifyDataset(context.WithoutCancel(t.Context()), lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+		returned <- err == nil && exited.Load()
+	}()
+	<-entered
+	select {
+	case <-returned:
+		t.Fatal("VerifyDataset returned while its last callback was running")
+	default:
+	}
+	close(release)
+	if ok := <-returned; !ok {
+		t.Fatal("VerifyDataset returned an error or before its last callback exited")
+	}
 }

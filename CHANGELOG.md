@@ -11,7 +11,7 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Inspection progress (experimental)**: `inspect.WithProgress(fn)` reports `VerifyDataset` progress as `inspect.ProgressEvent` values: phase starts and completions for discovery, metadata, and reconciliation, and step counts with their totals, where `inspect.UnknownTotal` marks an unknown total. The last event of each call carries `StatusCompleted`, `StatusFailed`, or `StatusCanceled`. Delivery is synchronous and serialized, reads no storage, and leaves the report unchanged. `PUBLIC_API.md` § Inspection and Maintenance states the rule.
+- **Inspection progress (experimental)**: `inspect.WithProgress(fn)` reports `VerifyDataset` progress as `inspect.ProgressEvent` values: phase starts and completions for discovery, metadata, and reconciliation, and step counts with their totals, where `inspect.UnknownTotal` marks an unknown total. The last event of each call that reads storage carries `StatusCompleted`, `StatusFailed`, or `StatusCanceled`. Delivery is synchronous and serialized, reads no storage, and leaves the report unchanged. `PUBLIC_API.md` § Inspection and Maintenance states the rule.
 
 ---
 
