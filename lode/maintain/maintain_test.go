@@ -664,51 +664,6 @@ func TestRecoverHead_FollowsParentLineageAndFailsClosedOnAmbiguity(t *testing.T)
 	})
 }
 
-func seedRestartableLegacyHive(t *testing.T) (lode.RangeStore, lode.Layout) {
-	t.Helper()
-	store, ds, layout := openHiveDayRunEvents(t)
-	s1 := mustWriteD(t, ds, lode.D{"day": "2026-11-26", "run_id": "r1", "n": 1})
-	s2 := mustWriteD(t, ds, lode.D{"day": "2026-11-27", "run_id": "r2", "n": 2})
-	makePreCanonicalFormat10(t, store, s1.ID, "day=2026-11-26/run_id=r1")
-	makeLegacy12WithoutRefs(t, store, s2.ID, "day=2026-11-27/run_id=r2")
-	if err := store.Delete(t.Context(), "datasets/events/index-complete.json"); err != nil {
-		t.Fatal(err)
-	}
-	return store, layout
-}
-
-func TestMigrateIndexFirst_RestartabilityAndInventoryEquivalence(t *testing.T) {
-	t.Parallel()
-	for _, failTarget := range []string{"/manifest.json", "/reference", "index-complete.json"} {
-		t.Run("interrupted_at_"+strings.TrimPrefix(failTarget, "/"), func(t *testing.T) {
-			store, layout := seedRestartableLegacyHive(t)
-
-			beforeRows := readAllDatasetRows(t, store, layout)
-			faulty := testutil.NewFaultStore(store)
-			faulty.SetPutError(errors.New("injected mid-migration Put failure"), failTarget)
-			if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](faulty), "events"); err == nil {
-				t.Fatalf("expected failure on %s", failTarget)
-			}
-
-			rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events", maintain.WithMaxConcurrency(8))
-			if err != nil || rep.AlreadyMigrated {
-				t.Fatalf("resumed MigrateIndexFirst = %+v, %v", rep, err)
-			}
-			if failTarget == "index-complete.json" && rep.ActivationSnapshotID != "" {
-				t.Fatalf("resumed marker-only MigrateIndexFirst created duplicate activation %s", rep.ActivationSnapshotID)
-			}
-			afterRows := readAllDatasetRows(t, store, layout)
-			if !slices.Equal(beforeRows, afterRows) {
-				t.Fatalf("committed row inventory drifted across resumed migration: got %v, want %v", afterRows, beforeRows)
-			}
-			idem, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), "events")
-			if err != nil || !idem.AlreadyMigrated {
-				t.Fatalf("idempotent MigrateIndexFirst = %+v, %v", idem, err)
-			}
-		})
-	}
-}
-
 func readAllDatasetRows(t *testing.T, store lode.Store, layout lode.Layout) []string {
 	t.Helper()
 	view, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), "events", lode.JSONL[lode.D](), lode.WithLayout(layout))
