@@ -73,3 +73,24 @@ func TestReporter_SettleReportsABlockingStepOnce(t *testing.T) {
 		}
 	}
 }
+
+// A total that the bound does not divide still reports at most the bound,
+// because the stride rounds up.
+func TestReporter_BoundHoldsForAnyTotal(t *testing.T) {
+	t.Parallel()
+	for _, total := range []int{1, 99, 101, 199, 479, 100_001} {
+		progress := 0
+		r := NewReporter(func(e Event) {
+			if e.Kind == EventProgress {
+				progress++
+			}
+		}, time.Now())
+		r.BeginStep(StepMetadataObjects, total)
+		for range total {
+			r.Advance(1)
+		}
+		if progress > 1+progressEventsPerStep {
+			t.Errorf("total %d reported %d progress events, more than %d", total, progress, 1+progressEventsPerStep)
+		}
+	}
+}
