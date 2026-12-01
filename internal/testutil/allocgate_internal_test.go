@@ -3,6 +3,7 @@ package testutil
 import "testing"
 
 func TestDistribution_ReportsMinimumMedianAndMaximum(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		figures []float64
