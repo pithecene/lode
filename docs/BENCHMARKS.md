@@ -387,6 +387,90 @@ The costs a later change could reduce, and what each would give up:
   orphaned reference, because it would list references. That too would be a lighter operation,
   not an equivalent `VerifyDataset`.
 
+### Migration restart
+
+`TestMigrateIndexFirst_RestartsAtEachPublicationBoundary` in
+`lode/maintain/restart_test.go` models a process that dies at each
+publication boundary of `maintain.MigrateIndexFirst`. At the interrupted
+store call it copies the store, before that call's own reconciliation runs,
+and restarts the migration from the copy. It runs on the memory and FS
+stores. The fixture is a legacy Hive dataset of two-partition snapshots:
+historical partition-only manifests (format `1.0.0`), legacy `1.2.0`
+snapshots, retained partition copies, tombstones, an orphan, a staged
+attempt, and one current-format snapshot with its references.
+
+Each row checks the interrupted call's outcome and the durable state it
+left. After the restart, every original snapshot keeps its object
+inventory, and exactly one activation is added. Every data object, every
+row, and the fixture's staged attempt stay byte for byte. The marker names
+the index-first protocol through the activation, a reader reports the index
+complete, and a further migration finds the dataset already migrated. No
+state before the activation commits reports a complete index.
+
+| Boundary | Interrupted call | Durable state at the crash | Restart |
+|---|---|---|---|
+| Promotion `Put` fails | fails | no new canonical manifest | promotes, backfills, activates |
+| Promotion `Put` applied, answer lost | fails | one more canonical manifest | the fresh scan skips it |
+| Reference backfill fails partway | fails | two references written | backfills the rest |
+| Reference `Put` applied, answer lost | fails | one reference written | backfills the rest |
+| Activation staged, swap not applied | fails | old head, the activation's staged attempt | stages and commits a new activation |
+| Activation swap applied, answer lost | completes | new pending head, staged attempt, no canonical manifest or marker | completes that activation under its own ID |
+| Activation committed, marker `Put` fails | fails | committed activation, no marker | writes the marker only |
+| Marker `Put` applied, answer lost | fails | committed activation and marker | already migrated |
+
+The committed-but-unmarked state separates two meanings of completeness.
+`inspect.VerifyDataset` reports `IndexComplete`, because the committed head
+records `partition_index: "complete"`. A Hive reader's `IndexComplete`
+reports false until the marker exists. In that state a partition-filtered
+`Manifests` call with `RequireComplete` yields `ErrIndexIncomplete` and
+stops, so a caller defers that listing or retries it after the marker
+repair.
+
+`TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption` expires
+a snapshot that the interrupted call had not yet repaired. The restart
+writes no manifest or reference for it, keeps its tombstone byte for byte,
+and leaves the dataset healthy and complete to inspection and readers.
+
+`TestMigrateIndexFirst_RestartCost` meters the restart after each boundary
+against an uninterrupted migration of the same fixture. Both run on the
+memory store with one worker, so the interruption point and every count
+reproduce (synthetic, logical store calls). The uninterrupted migration
+makes 92 requests: 1 listing, 37 `Get`, 26 `Exists`, 26 `Put`, 1 `Delete`,
+and 1 compare-and-swap.
+
+| Boundary | Restart requests | `Get` | `Exists` | `Put` | Swaps |
+|---|--:|--:|--:|--:|--:|
+| Promotion `Put` fails | 92 | 37 | 26 | 26 | 1 |
+| Promotion `Put` applied, answer lost | 88 | 36 | 24 | 25 | 1 |
+| Reference backfill fails partway | 77 | 35 | 18 | 21 | 1 |
+| Reference `Put` applied, answer lost | 80 | 35 | 20 | 22 | 1 |
+| Activation staged, swap not applied | 50 | 44 | 0 | 3 | 1 |
+| Activation swap applied, answer lost | 94 | 87 | 1 | 2 | 0 |
+| Activation committed, marker `Put` fails | 45 | 43 | 0 | 1 | 0 |
+| Marker `Put` applied, answer lost | 43 | 42 | 0 | 0 | 0 |
+
+A restart repeats the whole scan: it lists the dataset and reads its
+metadata again. The restart does not know which writes the interrupted call
+confirmed. It repairs what the fresh scan finds unrepaired, so an applied
+promotion or reference is skipped, not written again. The `ErrPathExists`
+comparison in the write path covers an object that appears between the scan
+and its write. A restart from a pending activation completes it, which
+scans the dataset a second time. Nothing persists between the calls except
+the objects already stored, so a restart costs the scan plus the remaining
+repairs.
+
+The table supersedes the earlier interrupted-`Put` restart test, whose
+three cases it covers on a richer fixture with stronger checks.
+`TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS` still covers
+an applied swap that the history engine confirms within one call.
+`TestMigrateIndexFirst_OnlineConcurrencyAndFencing` covers concurrent writers
+and a legacy commit during activation. At the S3 adapter,
+`TestStore_Put_OwnUploadAfterLostResponse` and
+`TestStore_CompareAndSwap_Requests` cover a lost upload answer and the swap's
+requests on a mock client, and both pass. The container-backed S3
+integration tests did not run, because this workstation has no Docker.
+
+
 ## Benchmark inventory
 
 | Benchmark | Location | Backend | Status |
