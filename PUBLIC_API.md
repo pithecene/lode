@@ -297,6 +297,31 @@ structural audit over any `lode.Factory[lode.ObjectStore]` (configured with
   (`[]inspect.MissingReference`), `PendingStaged`, `Tombstones`,
   `IncompleteExpiries`, `OrphanObjects`, and `Issues` (`[]inspect.Issue`).
 
+`inspect.WithProgress(fn func(inspect.ProgressEvent))` reports the progress of
+one `VerifyDataset` call. It reads no storage and does not change the report.
+`VerifyDataset` calls `fn` synchronously, one call at a time, from its own
+goroutines, and returns only after the last call. `fn` must return promptly
+and must not panic, and the caller cancels the context to stop the call. A nil
+`fn` fails with `ErrInvalidArgument` before the store opens, and an argument
+error reports no event.
+- `inspect.ProgressEvent` carries `Kind` (`inspect.EventKind`), `Phase`,
+  `Step`, `Done`, `Total`, `Elapsed`, `Status`, and `Err`.
+- `inspect.EventKind`: `inspect.EventPhaseStarted`, `inspect.EventProgress`,
+  `inspect.EventPhaseFinished` (completed phases only), and
+  `inspect.EventFinished`, the last event of every call that reads storage.
+- `inspect.Phase`, in order: `inspect.PhaseDiscovery`,
+  `inspect.PhaseMetadata`, and `inspect.PhaseReconciliation`.
+- `inspect.Step` names the unit of each count: `inspect.StepHeadPointer`,
+  `inspect.StepListedKeys` (store keys, reported before and after the
+  listing returns), `inspect.StepMetadataObjects`,
+  `inspect.StepPreCanonicalManifests`, `inspect.StepIndexMarker`,
+  `inspect.StepHeadResolution`, and `inspect.StepTombstonesChecked`. A count
+  advances in increments of about a hundredth of its total, and
+  `inspect.UnknownTotal` marks a total not yet known.
+- `inspect.Status` on `EventFinished`: `inspect.StatusCompleted`,
+  `inspect.StatusFailed`, or `inspect.StatusCanceled` (the call returned
+  `context.Canceled` or `context.DeadlineExceeded`).
+
 `maintain.MigrateIndexFirst(ctx, factory, id, opts...)` upgrades a pre-`1.3.0`
 dataset (`1.0.0`, `1.1.0`, or `1.2.0`) to format `1.3.0` publication semantics
 (`"index-first-v1"` on Hive layouts, `"canonical-v1"` on unpartitioned layouts)

@@ -37,6 +37,7 @@ type Option interface {
 type config struct {
 	flat        bool
 	concurrency int
+	progress    func(ProgressEvent)
 }
 
 type optionFunc func(*config) error
@@ -123,8 +124,21 @@ func VerifyDataset[S lode.ObjectStore](
 	if err != nil {
 		return nil, err
 	}
-	inv, err := datasetscan.ScanWithConcurrency(ctx, readOnlyStore{ObjectStore: store}, id, cfg.flat, cfg.concurrency)
+	progress := newReporter(cfg.progress)
+	rep, err := verify(ctx, store, id, cfg, progress)
+	progress.Finish(err)
+	return rep, err
+}
+
+func verify(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, cfg config, progress *datasetscan.Reporter) (*DatasetReport, error) {
+	inv, err := datasetscan.ScanWithProgress(ctx, readOnlyStore{ObjectStore: store}, id, cfg.flat, cfg.concurrency, progress)
 	if err != nil {
+		return nil, err
+	}
+	// A cancellation from the last phase's finish callback still stops the
+	// call: the caller cancels the context to stop it, and no store call
+	// remains to surface that.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return buildReport(inv)
