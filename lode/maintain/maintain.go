@@ -4,10 +4,10 @@
 // Pre-1.3.0 writer and retention binaries cache dataset settings after opening
 // and cannot be fenced retroactively by manifest changes alone. A format 1.3.0
 // writer commits format 1.3.0 on its first write to an existing dataset, so
-// callers MUST stop and exclude all pre-1.3.0 writers and retention processes
-// before the earlier of that first commit and an in-place migration, or commit
-// into a new dataset namespace when operational exclusion cannot be
-// guaranteed.
+// callers MUST stop and exclude every pre-1.3.0 process that can mutate the
+// dataset, such as writers, retention, and dataset removal, before the earlier
+// of that first commit and an in-place migration, or commit into a new
+// dataset namespace when operational exclusion cannot be guaranteed.
 //
 // Experimental: this package is outside Lode's v1.0 compatibility promise
 // (docs/plans/V1_API_DECISIONS.md D13). Its API may change in any release until

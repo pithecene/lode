@@ -25,8 +25,9 @@ import (
 // layouts, "canonical-v1" on unpartitioned layouts).
 //
 // Operational precondition: pre-1.3.0 writer and retention binaries cache
-// dataset settings after opening and MUST be stopped and excluded from further
-// writes before the earlier of the dataset's first format 1.3.0 commit and an
+// dataset settings after opening. Every pre-1.3.0 process that can mutate the
+// dataset, such as writers, retention, and dataset removal, MUST be stopped and
+// excluded before the earlier of the dataset's first format 1.3.0 commit and an
 // in-place migration (or commit into a new dataset namespace where operational
 // exclusion cannot be guaranteed).
 //

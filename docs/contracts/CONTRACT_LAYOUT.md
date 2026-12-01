@@ -101,7 +101,8 @@ Auxiliary control paths on every dataset layout (`<dataset dir>` is
   partition's `segments/<snapshot>/manifest.json` after the canonical manifest;
   readers accept both forms.
 - Pre-`1.3.0` writer and maintenance binaries do not re-read dataset settings
-  once opened, and they do not refuse a format `1.3.0` manifest. A format
+  once opened, and operators cannot rely on them to refuse a format `1.3.0`
+  manifest. A format
   `1.3.0` writer commits format `1.3.0` on its first write to an existing
   dataset, before any migration. Every pre-`1.3.0` process that can mutate a
   dataset, writer or maintenance, MUST be operationally excluded before the

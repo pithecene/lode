@@ -20,17 +20,17 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **The format `1.3.0` upgrade rule covers the first commit**: the rule required stopping older writers only before an in-place migration. A format `1.3.0` writer commits format `1.3.0` on its first write to an existing dataset, and Lode v0.18.7 and earlier do not refuse that format. Every older writer and maintenance process that can mutate the dataset must now stop before the earlier of its first format `1.3.0` commit and its migration. `CONTRACT_LAYOUT.md` § Hive Partition Index Requirements states the rule.
+- **The format `1.3.0` upgrade rule covers the first commit**: the rule required stopping older writers only before an in-place migration. A format `1.3.0` writer commits format `1.3.0` on its first write to an existing dataset, and operators cannot rely on Lode v0.18.7 or earlier to refuse that format. Every older process that can mutate the dataset, writer or maintenance, must now stop before the earlier of its first format `1.3.0` commit and its migration. `CONTRACT_LAYOUT.md` § Hive Partition Index Requirements states the rule.
 
 ### Known Limitations
 
-- **Inspection and readers can disagree on completeness**: a migration interrupted after its activation commits and before `index-complete.json` exists leaves a dataset that `inspect.VerifyDataset` reports `IndexComplete`, because the committed head records a complete index. That report is structural. A Hive dataset's `IndexComplete` returns false until the marker exists, and a `RequireComplete` listing returns `ErrIndexIncomplete`. Running `maintain.MigrateIndexFirst` again writes the marker. `docs/BENCHMARKS.md` § Migration restart describes the state.
+- **Inspection and readers can disagree on completeness**: a migration interrupted after its activation commits and before `index-complete.json` exists leaves a dataset that `inspect.VerifyDataset` reports `IndexComplete`, because the committed head records a complete index. That report is structural. A Hive dataset's `IndexComplete` returns false until the marker exists, and a partition-filtered `Manifests` call with `RequireComplete` returns `ErrIndexIncomplete`. Running `maintain.MigrateIndexFirst` again writes the marker. `docs/BENCHMARKS.md` § Migration restart describes the state.
 - **Inspection verifies no data object checksum**: `inspect.VerifyDataset` reads manifests, partition references, tombstones, and the index marker. A healthy report shows structural consistency, not the integrity of data object bytes.
 - **Migration restart evidence covers local stores only**: a `maintain.MigrateIndexFirst` restart after an interruption at each publication boundary completes the migration on the memory and filesystem stores. No evidence yet covers those restarts on a remote object store.
 
 ### Upgrade Notes
 
-- **From v0.18.7 or earlier**: the upgrade crosses manifest format `1.3.0`. Before the earlier of the dataset's first format `1.3.0` commit and `maintain.MigrateIndexFirst`, stop and exclude every older writer and maintenance process that can mutate it. Otherwise, leave the dataset untouched and commit to a new dataset. Preview the migration with `maintain.WithDryRun()`. Afterwards, confirm that `inspect.VerifyDataset` reports `Healthy()` and `IndexComplete`, and that the dataset's `IndexComplete` returns true, before relying on `RequireComplete` listings.
+- **From v0.18.7 or earlier**: the upgrade crosses manifest format `1.3.0`. For a dataset with standard internal names, before the earlier of the dataset's first format `1.3.0` commit and `maintain.MigrateIndexFirst`, stop and exclude every older process that can mutate it. Otherwise, leave the dataset untouched and commit to a new dataset. Preview the migration with `maintain.WithDryRun()`. Afterwards, confirm `inspect.VerifyDataset` reports `Healthy()` and `IndexComplete`, and that the dataset's `IndexComplete` returns true, before relying on `RequireComplete` listings. A dataset with custom internal names follows `PUBLIC_API.md` § Upgrading a dataset with custom internal names.
 
 ---
 
