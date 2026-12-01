@@ -9,11 +9,12 @@ import (
 
 // AllocGate bounds the allocations of one hot-path operation, by count and
 // by bytes. The ceilings are the figures measured when the gate was last
-// set: a change that allocates more fails the gate and must justify the
-// increase, and a change that allocates less lowers the ceilings to the new
-// figures (docs/BENCHMARKS.md §Allocation Gates). The byte ceiling catches a
-// single oversized allocation, which the count does not. Setup prepares the
-// operation and returns it.
+// set. A gate passes when one of its samples meets both ceilings (see
+// gateSamples); a change that fails the gate must justify the increase
+// before the ceilings rise, and a change that allocates less lowers the
+// ceilings to the new figures (docs/BENCHMARKS.md §Allocation Gates). The
+// byte ceiling catches a single oversized allocation, which the count does
+// not. Setup prepares the operation and returns it.
 type AllocGate struct {
 	Name   string
 	Allocs float64
@@ -42,9 +43,11 @@ const gateSamples = 10
 const AllocGateCalls = 1 + (gateRuns + 1) + gateRuns
 
 // RunAllocGates holds each gate's operation to its ceilings, measured as the
-// smallest of gateSamples independent samples (see gateSamples). Each sample
-// runs its operation once before it is measured, so state built lazily on
-// first use, such as a known head, is not counted. The race detector adds
+// best of gateSamples independent samples: the sample with the fewest
+// allocations among those that meet both ceilings, or among all samples
+// when none does (see gateSamples). Each sample runs its operation once
+// before it is measured, so state built lazily on first use, such as a
+// known head, is not counted. The race detector adds
 // allocations of its own, so callers exclude race builds. Each measurement starts after a garbage collection:
 // the figures count the allocations of the whole test binary, and a
 // collection that earlier tests leave pending otherwise adds to them. No

@@ -166,7 +166,8 @@ so the variation lies in the standard library, not in Lode. The Read and
 ReadAt ceilings still carry that two-allocation allowance from when each
 gate measured one sample. The gate now enforces the best of ten samples, so
 a ceiling reset uses the highest best-sample figure that the gate reports
-across `go test -count=120`, the statistic the gate enforces; the best
+across `go test ./lode ./lode/volume -run '^TestAllocationGates$'
+-count=120 -v`, the statistic the gate enforces; the best
 sample rarely shows a collision that only a single sample would.
 
 ### S3 (Docker-local)
