@@ -110,6 +110,9 @@ func settleTombstonedSnapshots(
 	cfg.reporter.BeginPhase(datasetscan.Phase(PhaseSettleExpiries))
 	cfg.reporter.BeginStep(datasetscan.Step(StepSettledSnapshots), len(ids))
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return endPhaseOn(ctx, cfg, err)
+		}
 		if !cfg.dryRun {
 			if err := deleteTombstonedArtifacts(ctx, store, inv, id); err != nil {
 				return endPhaseOn(ctx, cfg, err)
@@ -159,7 +162,7 @@ func migrateUnpartitioned(
 		return rep, nil
 	}
 	if cfg.dryRun {
-		return rep, plannedPhase(cfg, PhaseActivation, StepActivationCommit)
+		return rep, plannedPhase(ctx, cfg, PhaseActivation, StepActivationCommit, true)
 	}
 	var actID lode.SnapshotID
 	err = countedPhase(cfg, PhaseActivation, StepActivationCommit, func() (bool, error) {
@@ -199,7 +202,7 @@ func migrateHive(
 		return rep, err
 	}
 	if cfg.dryRun {
-		return rep, planHiveActivation(cfg, head, rep)
+		return rep, planHiveActivation(ctx, cfg, inv, head, rep)
 	}
 	return activateHiveIndex(ctx, store, inv, cfg, keys, codecDesc, rep)
 }
@@ -363,7 +366,12 @@ func writeFencedBatch[T any](
 		}
 	}
 	if rErr := reconcileMaintainRemoval(ctx, store, pointerKey, writtenKeys, putErr); rErr != nil {
-		return 0, 0, rErr
+		// A removal deleted this batch's writes; any other failure leaves the
+		// objects created before it in place, and they still count.
+		if errors.Is(rErr, lode.ErrRemoved) {
+			return 0, 0, rErr
+		}
+		return 0, created, rErr
 	}
 	stillOk, err := b.live(ctx)
 	if err != nil {
@@ -825,10 +833,20 @@ func countedPhase(cfg config, phase Phase, step Step, work func() (bool, error))
 	return nil
 }
 
-// plannedPhase reports, in a dry run, the one unit that a live run would write
-// in phase, without doing the work.
-func plannedPhase(cfg config, phase Phase, step Step) error {
-	return countedPhase(cfg, phase, step, func() (bool, error) { return true, nil })
+// plannedPhase reports, in a dry run, the phase that a live run would execute,
+// counting its one unit when the live run would create it, without doing the
+// work. No write happens, so a cancellation stops it before it completes.
+func plannedPhase(ctx context.Context, cfg config, phase Phase, step Step, creates bool) error {
+	cfg.reporter.BeginPhase(datasetscan.Phase(phase))
+	cfg.reporter.BeginStep(datasetscan.Step(step), 1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if creates {
+		cfg.reporter.Advance(1)
+	}
+	cfg.reporter.EndPhase()
+	return nil
 }
 
 func writeMarkerPhase(ctx context.Context, store lode.Store, inv *datasetscan.Inventory, cfg config, through lode.SnapshotID) error {
@@ -837,14 +855,15 @@ func writeMarkerPhase(ctx context.Context, store lode.Store, inv *datasetscan.In
 	})
 }
 
-// planHiveActivation reports, in a dry run, the activation and marker that a
-// live run would write: the marker alone when the head is already index
-// complete, as activateHiveIndex decides.
-func planHiveActivation(cfg config, head *lode.Manifest, rep *MigrationReport) error {
+// planHiveActivation reports, in a dry run, the activation and marker phases
+// that a live run would execute: the marker alone when the head is already
+// index complete, as activateHiveIndex decides. A marker the scan found
+// present would not be created, as the live writer's ErrPathExists shows.
+func planHiveActivation(ctx context.Context, cfg config, inv *datasetscan.Inventory, head *lode.Manifest, rep *MigrationReport) error {
 	if !isHeadAlreadyIndexComplete(head, rep) {
-		if err := plannedPhase(cfg, PhaseActivation, StepActivationCommit); err != nil {
+		if err := plannedPhase(ctx, cfg, PhaseActivation, StepActivationCommit, true); err != nil {
 			return err
 		}
 	}
-	return plannedPhase(cfg, PhaseIndexMarker, StepIndexMarkerWrite)
+	return plannedPhase(ctx, cfg, PhaseIndexMarker, StepIndexMarkerWrite, !inv.IndexMarkerPresent)
 }

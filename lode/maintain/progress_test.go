@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -299,7 +301,7 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 			if got := boundaries(log.all()); !slices.Equal(got, want) {
 				t.Fatalf("phase boundaries %v, want %v", got, want)
 			}
-			assertLastEventCarries(t, log.all(), maintain.StatusFailed, broken)
+			assertLastEventCarries(t, log.all(), maintain.StatusFailed, err)
 		})
 	}
 }
@@ -312,9 +314,12 @@ func TestMigrateIndexFirst_ProgressOfACancellation(t *testing.T) {
 	cases := []struct {
 		name   string
 		dryRun bool
+		at     maintain.Phase
+		before []maintain.Phase
 	}{
-		{"live", false},
-		{"dry run", true},
+		{"live at backfill", false, maintain.PhaseBackfillReferences, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests}},
+		{"dry run at backfill", true, maintain.PhaseBackfillReferences, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests}},
+		{"dry run at activation", true, maintain.PhaseActivation, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -324,7 +329,7 @@ func TestMigrateIndexFirst_ProgressOfACancellation(t *testing.T) {
 			var log progressLog
 			observe := func(e maintain.ProgressEvent) {
 				log.record(e)
-				if e.Kind == maintain.EventPhaseStarted && e.Phase == maintain.PhaseBackfillReferences {
+				if e.Kind == maintain.EventPhaseStarted && e.Phase == tc.at {
 					cancel()
 				}
 			}
@@ -337,12 +342,11 @@ func TestMigrateIndexFirst_ProgressOfACancellation(t *testing.T) {
 				t.Fatalf("MigrateIndexFirst after cancel = %v, want context.Canceled", err)
 			}
 			events := log.all()
-			want := append(append(completed(scanPhases...), completed(maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests)...),
-				"start "+string(maintain.PhaseBackfillReferences), "finished canceled")
+			want := append(append(completed(scanPhases...), completed(tc.before...)...), "start "+string(tc.at), "finished canceled")
 			if got := boundaries(events); !slices.Equal(got, want) {
 				t.Fatalf("phase boundaries %v, want %v", got, want)
 			}
-			assertLastEventCarries(t, events, maintain.StatusCanceled, context.Canceled)
+			assertLastEventCarries(t, events, maintain.StatusCanceled, err)
 			if got := lastCounts(t, events)[maintain.StepBackfilledReferences]; got.Done != rep.BackfilledReferences {
 				t.Fatalf("backfill count %d, report %d: progress must count confirmed work only", got.Done, rep.BackfilledReferences)
 			}
@@ -379,7 +383,7 @@ func TestMigrateIndexFirst_ProgressReportsTheRescanAfterAStagedHead(t *testing.T
 			discoveryStarts = append(discoveryStarts, i)
 		}
 	}
-	if len(discoveryStarts) != 2 || events[discoveryStarts[1]+1].Done != 0 {
+	if len(discoveryStarts) != 2 || !restartsAtZero(events[discoveryStarts[1]+1]) {
 		t.Fatalf("second scan at %v did not restart its counts: %+v", discoveryStarts, events)
 	}
 }
@@ -455,5 +459,47 @@ func assertLastEventCarries(t *testing.T, events []maintain.ProgressEvent, statu
 	end := events[len(events)-1]
 	if end.Kind != maintain.EventFinished || end.Status != status || !errors.Is(end.Err, err) {
 		t.Fatalf("last event = %+v, want a %s finish carrying %v", end, status, err)
+	}
+}
+
+// restartsAtZero reports whether e is the head pointer's opening count.
+func restartsAtZero(e maintain.ProgressEvent) bool {
+	return e.Kind == maintain.EventProgress && e.Step == maintain.StepHeadPointer && e.Done == 0
+}
+
+// concurrentWriterStore answers every reference Put after the first as if
+// another writer had just created the same object, so the migration finds
+// those references present and creates only the first itself.
+type concurrentWriterStore struct {
+	lode.Store
+	first atomic.Bool
+}
+
+func (s *concurrentWriterStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if err := s.Store.Put(ctx, key, r); err != nil {
+		return err
+	}
+	if strings.HasSuffix(key, "/reference") && !s.first.CompareAndSwap(false, true) {
+		return lode.ErrPathExists
+	}
+	return nil
+}
+
+// A writing step that ends between reporting strides still reports its last
+// confirmed count: of 120 planned references, other writers supply all but
+// one, so the backfill reports 1 of 120 created although the report counts
+// 120 references in place.
+func TestMigrateIndexFirst_ProgressFlushesTheLastCreationBelowTheStride(t *testing.T) {
+	t.Parallel()
+	fx := buildBudgetFixture(t, budgetSpec{Snapshots: 60, Partitions: 2})
+	store := &concurrentWriterStore{Store: fx.store}
+	var log progressLog
+	rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithMaxConcurrency(1), maintain.WithProgress(log.record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := lastCounts(t, log.all())[maintain.StepBackfilledReferences]
+	if rep.BackfilledReferences < 101 || last.Total != rep.BackfilledReferences || last.Done != 1 {
+		t.Fatalf("backfill reported %d of %d, report %d; want 1 created of at least 101", last.Done, last.Total, rep.BackfilledReferences)
 	}
 }
