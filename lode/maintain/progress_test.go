@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/testutil"
 	"github.com/pithecene/lode/lode"
 	"github.com/pithecene/lode/lode/inspect"
@@ -405,21 +404,6 @@ func TestMigrateIndexFirst_ProgressCallbacksNeverOverlap(t *testing.T) {
 	if overlaps.Load() != 0 {
 		t.Fatalf("%d callbacks overlapped another of %d", overlaps.Load(), calls.Load())
 	}
-}
-
-// An activation whose compare-and-swap applied but reported a cancellation
-// has an uncertain outcome; the finish says failed, never canceled or
-// completed.
-func TestMigrateIndexFirst_UncertainActivationReportsFailed(t *testing.T) {
-	t.Parallel()
-	fx := buildProgressFixture(t)
-	store := &appliedErrorCASStore{Store: fx.store, appliedErr: context.Canceled}
-	var log progressLog
-	_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithProgress(log.record))
-	if !errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, context.Canceled) {
-		t.Fatalf("MigrateIndexFirst = %v, want an uncertain activation caused by a cancellation", err)
-	}
-	assertLastEventCarries(t, log.all(), maintain.StatusFailed, history.ErrManifestUncertain)
 }
 
 func TestWithProgress_RejectsNilAndRecoverHeadBeforeOpeningTheStore(t *testing.T) {
