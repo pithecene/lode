@@ -135,6 +135,12 @@ func verify(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, cfg 
 	if err != nil {
 		return nil, err
 	}
+	// A cancellation from the last phase's finish callback still stops the
+	// call: the caller cancels the context to stop it, and no store call
+	// remains to surface that.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return buildReport(inv)
 }
 

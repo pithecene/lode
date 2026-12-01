@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pithecene/lode/internal/testutil"
@@ -464,33 +465,64 @@ func assertBoundariesUntil(t *testing.T, events []inspect.ProgressEvent, failed 
 	}
 }
 
-// VerifyDataset returns only after its last callback has returned.
+// VerifyDataset returns only after its last callback has returned. Inside a
+// synctest bubble, Wait settles every goroutine while the callback is held,
+// so a call that returned early, or delivered asynchronously, is seen.
 func TestWithProgress_ReturnsOnlyAfterTheLastCallback(t *testing.T) {
 	t.Parallel()
-	store, _ := seedHiveDayEvents(t, "d1")
-	entered, release := make(chan struct{}), make(chan struct{})
-	var exited atomic.Bool
-	observe := func(e inspect.ProgressEvent) {
-		if e.Kind != inspect.EventFinished {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		store, _ := seedHiveDayEvents(t, "d1")
+		entered, release := make(chan struct{}), make(chan struct{})
+		var held atomic.Bool
+		observe := func(e inspect.ProgressEvent) {
+			if e.Kind != inspect.EventFinished {
+				return
+			}
+			held.Store(true)
+			close(entered)
+			<-release
+			held.Store(false)
 		}
-		close(entered)
-		<-release
-		exited.Store(true)
+		var returned atomic.Bool
+		var heldAtReturn atomic.Bool
+		go func() {
+			_, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+			if err != nil {
+				t.Error(err)
+			}
+			heldAtReturn.Store(held.Load())
+			returned.Store(true)
+		}()
+		<-entered
+		synctest.Wait()
+		if returned.Load() {
+			t.Fatal("VerifyDataset returned while its last callback was running")
+		}
+		close(release)
+		synctest.Wait()
+		if !returned.Load() || heldAtReturn.Load() {
+			t.Fatal("VerifyDataset did not return after its last callback, or returned during it")
+		}
+	})
+}
+
+// A cancellation from the final phase's finish callback stops the call: no
+// report, and a canceled finish.
+func TestWithProgress_CancellationAtTheLastPhaseFinishReportsCanceled(t *testing.T) {
+	t.Parallel()
+	store, _ := seedHiveDayEvents(t, "d1", "d2")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var log eventLog
+	observe := func(e inspect.ProgressEvent) {
+		log.record(e)
+		if e.Kind == inspect.EventPhaseFinished && e.Phase == inspect.PhaseReconciliation {
+			cancel()
+		}
 	}
-	returned := make(chan bool, 1)
-	go func() {
-		_, err := inspect.VerifyDataset(context.WithoutCancel(t.Context()), lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
-		returned <- err == nil && exited.Load()
-	}()
-	<-entered
-	select {
-	case <-returned:
-		t.Fatal("VerifyDataset returned while its last callback was running")
-	default:
+	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+	if !errors.Is(err, context.Canceled) || rep != nil {
+		t.Fatalf("VerifyDataset canceled at the last phase finish = %v, %v; want nil, context.Canceled", rep, err)
 	}
-	close(release)
-	if ok := <-returned; !ok {
-		t.Fatal("VerifyDataset returned an error or before its last callback exited")
-	}
+	assertFinished(t, log.all(), inspect.StatusCanceled, context.Canceled)
 }

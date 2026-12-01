@@ -2,6 +2,7 @@ package datasetscan
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,7 +81,7 @@ func TestReporter_SettleReportsABlockingStepOnce(t *testing.T) {
 // because the stride rounds up.
 func TestReporter_BoundHoldsForAnyTotal(t *testing.T) {
 	t.Parallel()
-	for _, total := range []int{1, 99, 101, 199, 479, 100_001} {
+	for _, total := range []int{1, 99, 101, 199, 479, 100_001, math.MaxInt} {
 		progress := 0
 		r := NewReporter(func(e Event) {
 			if e.Kind == EventProgress {
@@ -88,7 +89,8 @@ func TestReporter_BoundHoldsForAnyTotal(t *testing.T) {
 			}
 		}, time.Now())
 		r.BeginStep(StepMetadataObjects, total)
-		for range total {
+		// A total too large to reach still holds the bound over the units done.
+		for range min(total, 200_000) {
 			r.Advance(1)
 		}
 		if progress > 1+progressEventsPerStep {

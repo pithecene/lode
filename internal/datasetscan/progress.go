@@ -118,7 +118,10 @@ func (r *Reporter) BeginStep(s Step, total int) {
 	r.step, r.done, r.total, r.reported = s, 0, total, 0
 	// The stride rounds up, so a step reports at most progressEventsPerStep
 	// counts after its first.
-	r.stride = max(1, (total+progressEventsPerStep-1)/progressEventsPerStep)
+	r.stride = 1
+	if total > 0 {
+		r.stride = 1 + (total-1)/progressEventsPerStep // ceiling without overflow
+	}
 	r.emitProgress()
 }
 

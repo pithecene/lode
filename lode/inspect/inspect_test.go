@@ -78,7 +78,6 @@ func seedHiveDayEvents(t *testing.T, days ...string) (lode.Store, []*lode.Snapsh
 
 func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
 	t.Run("legacy pre-canonical, missing reference, incomplete expiry, and orphan", func(t *testing.T) {
 		store, snaps := seedHiveDayEvents(t, "d1", "d2", "d3")
@@ -89,6 +88,7 @@ func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 
 		// Remove headSnap's partition reference and index-complete.json, downgrading head to 1.2.0.
 		downgradeCanonicalTo12(t, store, "datasets/events/segments/"+string(headSnap.ID)+"/manifest.json")
+		ctx := t.Context()
 		if err := store.Delete(ctx, "datasets/events/partitions/day=d3/segments/"+string(headSnap.ID)+"/reference"); err != nil {
 			t.Fatal(err)
 		}
@@ -135,6 +135,7 @@ func TestVerifyDataset_DetectsLegacyGapsPendingHeadsAndIssues(t *testing.T) {
 	})
 
 	t.Run("pending staged head and error sentinels", func(t *testing.T) {
+		ctx := t.Context()
 		store := lode.NewMemory()
 		faulty := testutil.NewFaultStore(store)
 		faulty.SetPutError(errors.New("manifest lost"), "/manifest.json")
