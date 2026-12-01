@@ -372,8 +372,8 @@ func completedPhases(phases []inspect.Phase) []string {
 	return out
 }
 
-// compareBoundaries compares the events' phase starts, phase finishes, and
-// call finish with want.
+// compareBoundaries checks the phase order alone: coalesced progress counts
+// vary with timing and stride without changing which phases start and finish.
 func compareBoundaries(t *testing.T, events []inspect.ProgressEvent, want []string) {
 	t.Helper()
 	var got []string
@@ -506,8 +506,10 @@ func TestWithProgress_ReturnsOnlyAfterTheLastCallback(t *testing.T) {
 			}()
 			<-entered
 			synctest.Wait()
+			// Error, not Fatal: the callback must still be released, and this
+			// closure runs on NoGoRoutineLeak's goroutine.
 			if returned.Load() {
-				t.Fatal("VerifyDataset returned while its last callback was running")
+				t.Error("VerifyDataset returned while its last callback was running")
 			}
 			close(release)
 			synctest.Wait()
