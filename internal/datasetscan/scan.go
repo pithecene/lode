@@ -252,10 +252,10 @@ func (inv *Inventory) collect(ctx context.Context, store lode.ObjectStore, keys 
 	}
 	slices.Sort(inv.PendingStaged)
 
-	if err := errors.Join(inv.loadPreCanonical(ctx, store, partManifests), inv.checkIndexMarker(ctx, store)); err != nil {
+	if err := errors.Join(inv.loadPreCanonical(ctx, store, partManifests), inv.checkIndexMarker(ctx, store)); err != nil { //nolint:errjoin // reason: the phase completes only after its loads succeed
 		return err
 	}
-	if err := endPhase(ctx, inv.progress); err != nil {
+	if err := endPhase(ctx, inv.progress); err != nil { //nolint:errjoin // reason: reconciliation starts only after the metadata phase completes
 		return err
 	}
 	return inv.finishCollect(ctx, store, keys, hasPointer)

@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-openapi/testify/v2/assert"
 )
 
 func TestReporter_NilReportsNothing(t *testing.T) {
@@ -114,15 +116,17 @@ func TestReporter_SerializesCallbacksAcrossWorkers(t *testing.T) {
 	}, time.Now())
 	const workers, perWorker = 16, 200
 	r.BeginStep(StepMetadataObjects, workers*perWorker)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for range perWorker {
-				r.Advance(1)
-			}
-		})
-	}
-	wg.Wait()
+	assert.NoGoRoutineLeak(t, func() {
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for range perWorker {
+					r.Advance(1)
+				}
+			})
+		}
+		wg.Wait()
+	})
 	if overlaps.Load() != 0 {
 		t.Fatalf("%d callbacks overlapped another of %d", overlaps.Load(), calls.Load())
 	}

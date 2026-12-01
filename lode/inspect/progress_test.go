@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-openapi/testify/v2/assert"
+
 	"github.com/pithecene/lode/internal/testutil"
 	"github.com/pithecene/lode/lode"
 	"github.com/pithecene/lode/lode/inspect"
@@ -352,11 +354,29 @@ func rangeStore(t *testing.T, store lode.Store) testutil.Store {
 // phases, in order, each once, then finish the call.
 func assertBoundaries(t *testing.T, events []inspect.ProgressEvent, finished ...inspect.Phase) {
 	t.Helper()
-	var want, got []string
-	for _, p := range finished {
-		want = append(want, "start "+string(p), "finish "+string(p))
+	compareBoundaries(t, events, append(completedPhases(finished), "finished"))
+}
+
+// assertBoundariesUntil checks that the events finish the given phases, then
+// start the failed phase and finish the call without finishing it.
+func assertBoundariesUntil(t *testing.T, events []inspect.ProgressEvent, failed inspect.Phase, finished ...inspect.Phase) {
+	t.Helper()
+	compareBoundaries(t, events, append(completedPhases(finished), "start "+string(failed), "finished"))
+}
+
+func completedPhases(phases []inspect.Phase) []string {
+	var out []string
+	for _, p := range phases {
+		out = append(out, "start "+string(p), "finish "+string(p))
 	}
-	want = append(want, "finished")
+	return out
+}
+
+// compareBoundaries compares the events' phase starts, phase finishes, and
+// call finish with want.
+func compareBoundaries(t *testing.T, events []inspect.ProgressEvent, want []string) {
+	t.Helper()
+	var got []string
 	for _, e := range events {
 		switch e.Kind {
 		case inspect.EventPhaseStarted:
@@ -393,29 +413,44 @@ func metadataObjects(t *testing.T, store lode.Store) int {
 	return n
 }
 
-// A cancellation during reconciliation, where no store call remains to
-// surface it, still ends the call canceled and without a report.
-func TestWithProgress_CancellationDuringReconciliationReportsNoCompletion(t *testing.T) {
+// A cancellation at reconciliation's start or at its finish, where no store
+// call remains to surface it, still ends the call canceled and without a
+// report.
+func TestWithProgress_CancellationInReconciliationReportsNoCompletion(t *testing.T) {
 	t.Parallel()
-	store, _ := seedHiveDayEvents(t, "d1", "d2")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var log eventLog
-	observe := func(e inspect.ProgressEvent) {
-		log.record(e)
-		if e.Kind == inspect.EventPhaseStarted && e.Phase == inspect.PhaseReconciliation {
-			cancel()
-		}
+	cases := []struct {
+		name            string
+		at              inspect.EventKind
+		finishedVisible bool
+	}{
+		{"at its start", inspect.EventPhaseStarted, false},
+		{"at its finish", inspect.EventPhaseFinished, true},
 	}
-	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
-	if !errors.Is(err, context.Canceled) || rep != nil {
-		t.Fatalf("VerifyDataset canceled in reconciliation = %v, %v; want nil, context.Canceled", rep, err)
-	}
-	events := log.all()
-	checkEventSequence(t, events)
-	assertFinished(t, events, inspect.StatusCanceled, context.Canceled)
-	if hasPhaseEvent(events, inspect.EventPhaseFinished, inspect.PhaseReconciliation) {
-		t.Fatal("a canceled reconciliation reported completion")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := seedHiveDayEvents(t, "d1", "d2")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var log eventLog
+			observe := func(e inspect.ProgressEvent) {
+				log.record(e)
+				if e.Kind == tc.at && e.Phase == inspect.PhaseReconciliation {
+					cancel()
+				}
+			}
+			rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+			if !errors.Is(err, context.Canceled) || rep != nil {
+				t.Fatalf("VerifyDataset canceled %s = %v, %v; want nil, context.Canceled", tc.name, rep, err)
+			}
+			events := log.all()
+			checkEventSequence(t, events)
+			assertFinished(t, events, inspect.StatusCanceled, context.Canceled)
+			// A cancellation at the finish came after the phase completed, so
+			// the finish is visible; one at the start must leave none.
+			if got := hasPhaseEvent(events, inspect.EventPhaseFinished, inspect.PhaseReconciliation); got != tc.finishedVisible {
+				t.Fatalf("reconciliation finish reported = %t, want %t", got, tc.finishedVisible)
+			}
+		})
 	}
 }
 
@@ -440,31 +475,6 @@ func TestWithProgress_ReconciliationFailureReportsFailed(t *testing.T) {
 	assertBoundariesUntil(t, events, inspect.PhaseReconciliation, inspect.PhaseDiscovery, inspect.PhaseMetadata)
 }
 
-// assertBoundariesUntil checks that the events finish the given phases, then
-// start the failed phase and finish the call without finishing it.
-func assertBoundariesUntil(t *testing.T, events []inspect.ProgressEvent, failed inspect.Phase, finished ...inspect.Phase) {
-	t.Helper()
-	var want, got []string
-	for _, p := range finished {
-		want = append(want, "start "+string(p), "finish "+string(p))
-	}
-	want = append(want, "start "+string(failed), "finished")
-	for _, e := range events {
-		switch e.Kind {
-		case inspect.EventPhaseStarted:
-			got = append(got, "start "+string(e.Phase))
-		case inspect.EventPhaseFinished:
-			got = append(got, "finish "+string(e.Phase))
-		case inspect.EventFinished:
-			got = append(got, "finished")
-		case inspect.EventProgress:
-		}
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("phase boundaries %v, want %v", got, want)
-	}
-}
-
 // VerifyDataset returns only after its last callback has returned. Inside a
 // synctest bubble, Wait settles every goroutine while the callback is held,
 // so a call that returned early, or delivered asynchronously, is seen.
@@ -485,44 +495,25 @@ func TestWithProgress_ReturnsOnlyAfterTheLastCallback(t *testing.T) {
 		}
 		var returned atomic.Bool
 		var heldAtReturn atomic.Bool
-		go func() {
-			_, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
-			if err != nil {
-				t.Error(err)
+		assert.NoGoRoutineLeak(t, func() {
+			go func() {
+				_, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
+				if err != nil {
+					t.Error(err)
+				}
+				heldAtReturn.Store(held.Load())
+				returned.Store(true)
+			}()
+			<-entered
+			synctest.Wait()
+			if returned.Load() {
+				t.Fatal("VerifyDataset returned while its last callback was running")
 			}
-			heldAtReturn.Store(held.Load())
-			returned.Store(true)
-		}()
-		<-entered
-		synctest.Wait()
-		if returned.Load() {
-			t.Fatal("VerifyDataset returned while its last callback was running")
-		}
-		close(release)
-		synctest.Wait()
+			close(release)
+			synctest.Wait()
+		})
 		if !returned.Load() || heldAtReturn.Load() {
 			t.Fatal("VerifyDataset did not return after its last callback, or returned during it")
 		}
 	})
-}
-
-// A cancellation from the final phase's finish callback stops the call: no
-// report, and a canceled finish.
-func TestWithProgress_CancellationAtTheLastPhaseFinishReportsCanceled(t *testing.T) {
-	t.Parallel()
-	store, _ := seedHiveDayEvents(t, "d1", "d2")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var log eventLog
-	observe := func(e inspect.ProgressEvent) {
-		log.record(e)
-		if e.Kind == inspect.EventPhaseFinished && e.Phase == inspect.PhaseReconciliation {
-			cancel()
-		}
-	}
-	rep, err := inspect.VerifyDataset(ctx, lode.Use[lode.ObjectStore](store), "events", inspect.WithProgress(observe))
-	if !errors.Is(err, context.Canceled) || rep != nil {
-		t.Fatalf("VerifyDataset canceled at the last phase finish = %v, %v; want nil, context.Canceled", rep, err)
-	}
-	assertFinished(t, log.all(), inspect.StatusCanceled, context.Canceled)
 }
