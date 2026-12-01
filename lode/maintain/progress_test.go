@@ -88,9 +88,9 @@ func lastCounts(t *testing.T, events []maintain.ProgressEvent) map[maintain.Step
 	return last
 }
 
-// comparable clears the fields that differ between two equivalent
+// withoutActivationIDs clears the fields that differ between two equivalent
 // migrations: the activation snapshot ID that each run generates.
-func comparable(rep *maintain.MigrationReport) maintain.MigrationReport {
+func withoutActivationIDs(rep *maintain.MigrationReport) maintain.MigrationReport {
 	out := *rep
 	out.ActivationSnapshotID, out.HeadID = "", ""
 	return out
@@ -120,7 +120,7 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 			plain, plainCalls := migrateMetered(t, plainStore, opts...)
 			var log progressLog
 			observed, observedCalls := migrateMetered(t, observedStore, append(opts, maintain.WithProgress(log.record))...)
-			if !reflect.DeepEqual(comparable(plain), comparable(observed)) {
+			if !reflect.DeepEqual(withoutActivationIDs(plain), withoutActivationIDs(observed)) {
 				t.Fatalf("report with progress differs:\nwithout %+v\nwith    %+v", plain, observed)
 			}
 			if !maps.Equal(plainCalls, observedCalls) {
