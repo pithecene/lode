@@ -337,6 +337,58 @@ The costs a later change could reduce, and what each would give up:
   orphaned reference, because it would list references. That too would be a lighter operation,
   not an equivalent `VerifyDataset`.
 
+### Migration restart
+
+`TestMigrateIndexFirst_RestartsAtEachPublicationBoundary` in
+`lode/maintain/restart_test.go` interrupts `maintain.MigrateIndexFirst` at
+each publication boundary, on the memory and FS stores, then reruns it on
+the same store. The fixture is a legacy Hive dataset of twelve two-partition
+snapshots with historical partition-only manifests (format `1.0.0`), retained
+partition copies, tombstones, an orphan, and a staged attempt. After every
+rerun the dataset keeps its original committed snapshots plus exactly one
+activation, every data object byte for byte, and every row, and
+`inspect.VerifyDataset` reports it healthy, marked, and index-complete. A
+further migration then finds it already migrated. No interrupted state
+reports a complete index before the activation commits. After the
+activation, the head records `partition_index: "complete"`, which Lode
+accepts as completeness with or without the marker.
+
+`TestMigrateIndexFirst_RestartCost` meters the rerun after each boundary
+against an uninterrupted migration of the same fixture, on the memory store
+(synthetic, logical store calls). The uninterrupted migration makes 89
+requests: 1 listing, 34 `Get`, 26 `Exists`, 26 `Put`, 1 `Delete`, and 1
+compare-and-swap.
+
+| Boundary | First call | Rerun requests | Rerun `Put` | Rerun swaps |
+|---|---|--:|--:|--:|
+| Promotion `Put` fails | fails | 81 | 24 | 1 |
+| Promotion `Put` applied, answer lost | fails | 77 | 23 | 1 |
+| Reference backfill fails partway | fails | 50 | 5 | 1 |
+| Reference `Put` applied, answer lost | fails | 50 | 4 | 1 |
+| Activation staged, swap fails | fails | 47 | 3 | 1 |
+| Activation swap applied, answer lost | completes | 40 | 0 | 0 |
+| Activation committed, marker `Put` fails | fails | 42 | 1 | 0 |
+| Marker `Put` applied, answer lost | fails | 40 | 0 | 0 |
+
+A restart repeats the whole scan: every rerun lists the dataset once and
+reads its metadata again, about 40 `Get` calls on this fixture. It retries
+only the writes that the interrupted call did not confirm. An object already
+written costs a `Put` that reports `ErrPathExists` and a `Get` that compares
+its bytes, and the rerun never writes more than an uninterrupted migration.
+The activation commits once: a rerun after a committed activation writes
+only the marker, or nothing when the marker exists. Nothing persists between
+the calls except the objects the store already holds, so the cost of a
+restart is the cost of the scan plus the unconfirmed writes.
+
+The table supersedes the earlier interrupted-`Put` test, whose three cases
+it covers on a richer fixture with stronger checks. Existing tests already
+cover the other boundaries: an applied swap that the history engine
+confirms within the call (`TestMaintain_RecoverFenceReuseMalformedPointerAndAppliedCAS`),
+concurrent writers and a legacy commit during activation
+(`TestMigrateIndexFirst_OnlineConcurrencyAndFencing`), and removal during
+staged recovery (`TestMaintain_ConcurrencyValidationAndConcurrentRemovalFence`).
+The S3 fault fixtures did not run, because this workstation has no Docker.
+
 ## Benchmark inventory
 
 | Benchmark | Location | Backend | Status |
