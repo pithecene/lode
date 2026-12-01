@@ -329,7 +329,7 @@ real data. The criteria of this section remain unmet.
 - [ ] Zero silent data corruption in Dataset data during dogfooding (Volume half moved to §4, D9)
   - **Status:** Not met. Size, row-count, and parse checks found no corruption, but those checks cannot rule out silent corruption.
   - **Evidence:** Every referenced data file of 96,478 snapshots matches its manifest size and parses as JSONL ([`dogfood_audit_2026-10.md`](dogfood_audit_2026-10.md) F1). No file carries a checksum. (2026-10-20, private-A)
-  - **Evidence:** After the migration, `inspect.VerifyDataset` found no structural issue across 96,957 committed snapshots. That check reads manifests, partition references, tombstones, and the index marker, and verifies no data object checksum, so it is no evidence of checksum-backed integrity. (2026-11-30, private-A)
+  - **Evidence:** After the migration, `inspect.VerifyDataset` reported zero structural issues and zero missing partition references across 96,957 committed snapshots. That check reads manifests, partition references, tombstones, and the index marker, and verifies no data object checksum, so it is no evidence of checksum-backed integrity. (2026-11-30, private-A)
   - **Issue:** none
 
 - [x] Zero manifest deserialization failures on same-version data
