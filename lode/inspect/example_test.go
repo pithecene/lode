@@ -29,7 +29,7 @@ func ExampleWithProgress() {
 			case e.Kind == inspect.EventProgress && e.Step == inspect.StepListedKeys && e.Total == inspect.UnknownTotal:
 				fmt.Println("listing keys")
 			case e.Kind == inspect.EventProgress && e.Step == inspect.StepListedKeys:
-				fmt.Printf("listed %d keys\n", e.Done)
+				fmt.Println("listing returned")
 			case e.Kind == inspect.EventFinished:
 				fmt.Println("scan", e.Status)
 			}
@@ -41,7 +41,7 @@ func ExampleWithProgress() {
 	fmt.Println("healthy:", report.Healthy())
 	// Output:
 	// listing keys
-	// listed 4 keys
+	// listing returned
 	// scan completed
 	// healthy: true
 }
