@@ -25,13 +25,14 @@ type AllocGate struct {
 const gateRuns = 100
 
 // gateSamples is the number of independent measurements of each gate. Each
-// sample prepares the operation afresh, and the gate holds the smallest
-// figure to its ceiling. Snapshot IDs carry a random nonce, and
-// encoding/json/v2 caches decoded strings in slots chosen by a hash of their
-// first and last bytes, so how many decoded IDs collide in that cache, and
-// with it the allocation count, varies from one fixture to the next. A change
-// that allocates more raises every sample, the smallest included, so the
-// minimum still catches it.
+// sample prepares the operation afresh, and the gate passes when one sample
+// meets both ceilings. Snapshot IDs and Volume block paths carry random hex,
+// and encoding/json/v2 caches decoded strings in slots chosen by a hash of
+// their first and last bytes, so how many decoded strings collide in that
+// cache, and with it the allocation count, varies from one fixture to the
+// next. A change that allocates more raises every sample, so it fails the
+// gate once it lifts the best sample over a ceiling; a smaller increase, or
+// one that only some fixtures incur, can still pass.
 const gateSamples = 10
 
 // AllocGateCalls is the number of times RunAllocGates calls each operation:
@@ -56,13 +57,16 @@ func RunAllocGates(t *testing.T, gates []AllocGate) {
 	t.Helper()
 	for _, g := range gates {
 		t.Run(g.Name, func(t *testing.T) {
-			allocs, bytes := measureGate(t, g)
-			t.Logf("measured ceilings: Allocs: %.0f, Bytes: %d", allocs, byteCeiling(bytes))
-			if allocs > g.Allocs {
-				t.Errorf("%s: %.0f allocations per run, ceiling %.0f", g.Name, allocs, g.Allocs)
+			best, ok := bestSample(measureSamples(t, g), g.Allocs, g.Bytes)
+			t.Logf("measured ceilings: Allocs: %.0f, Bytes: %d", best.allocs, byteCeiling(best.bytes))
+			if ok {
+				return
 			}
-			if bytes > g.Bytes {
-				t.Errorf("%s: %d bytes allocated per run, ceiling %d", g.Name, bytes, g.Bytes)
+			if best.allocs > g.Allocs {
+				t.Errorf("%s: %.0f allocations per run, ceiling %.0f", g.Name, best.allocs, g.Allocs)
+			}
+			if best.bytes > g.Bytes {
+				t.Errorf("%s: %d bytes allocated per run, ceiling %d", g.Name, best.bytes, g.Bytes)
 			}
 		})
 	}
@@ -88,16 +92,38 @@ func bytesPerRun(op func()) uint64 {
 	return (after.TotalAlloc - before.TotalAlloc) / gateRuns
 }
 
-// measureGate returns the smallest allocation count and byte figure of
-// gateSamples samples, each on a freshly prepared operation.
-func measureGate(t *testing.T, g AllocGate) (allocs float64, bytes uint64) {
+// gateSample is one measurement of a gate: allocations and bytes per run.
+type gateSample struct {
+	allocs float64
+	bytes  uint64
+}
+
+// measureSamples measures gateSamples samples, each on a freshly prepared
+// operation.
+func measureSamples(t *testing.T, g AllocGate) []gateSample {
 	t.Helper()
-	allocs, bytes = math.Inf(1), math.MaxUint64
+	samples := make([]gateSample, 0, gateSamples)
 	for range gateSamples {
-		a, b := measureSample(t, g)
-		allocs, bytes = min(allocs, a), min(bytes, b)
+		allocs, bytes := measureSample(t, g)
+		samples = append(samples, gateSample{allocs: allocs, bytes: bytes})
 	}
-	return allocs, bytes
+	return samples
+}
+
+// bestSample returns the sample a gate is judged by. Allocations and bytes
+// stay paired: ok reports whether one sample meets both ceilings, and the
+// returned sample is the fewest-allocation sample that does, or, when none
+// does, the fewest-allocation sample overall.
+func bestSample(samples []gateSample, maxAllocs float64, maxBytes uint64) (best gateSample, ok bool) {
+	best = gateSample{allocs: math.Inf(1), bytes: math.MaxUint64}
+	for _, s := range samples {
+		meets := s.allocs <= maxAllocs && s.bytes <= maxBytes
+		better := s.allocs < best.allocs || (s.allocs == best.allocs && s.bytes < best.bytes)
+		if (meets && !ok) || (meets == ok && better) {
+			best, ok = s, meets
+		}
+	}
+	return best, ok
 }
 
 // measureSample prepares g's operation, warms it, and measures it once.

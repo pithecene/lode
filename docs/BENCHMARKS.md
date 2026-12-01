@@ -90,18 +90,21 @@ holds each hot path of the Dataset and Volume APIs to a ceiling on the
 allocations per operation and on the bytes they allocate, measured on the
 in-memory store with the head known. The gates run in every `go test`
 without the race detector, which adds allocations of its own. Each gate
-holds the smallest figure of ten independent samples to its ceiling, each
-sample on a freshly prepared operation. Snapshot IDs carry a random nonce,
-and `encoding/json/v2` caches decoded strings in slots chosen by the first
-and last bytes of each string, so the number of decoded IDs that collide in
-that cache varies from one fixture to the next. The Volume Commit gate
-decodes a manifest that grows with every commit, and over 100 runs of one
+measures ten independent samples, each on a freshly prepared operation, and
+passes when one sample meets both ceilings; it reports that sample, or the
+one with the fewest allocations. Snapshot IDs and Volume block paths carry
+random hex, and `encoding/json/v2` caches decoded strings in slots chosen
+by the first and last bytes of each string, so the number of decoded
+strings that collide in that cache varies from one fixture to the
+next. The Volume Commit gate decodes a manifest that grows with every commit, and over 100 runs of one
 build its single-sample figure ranged from 90 to 104 allocations against a
 ceiling of 105. On the Windows runner a single sample reached 107 and 108.
-Over 20 runs the smallest of ten samples ranged from 89 to 95. A change that
-allocates more raises every sample, the smallest included, so the minimum
-still catches it. The gates count the
-allocations of the whole test binary, so each measurement starts after a
+Over 20 runs the best of ten samples ranged from 89 to 95. A change that
+allocates more raises every sample, so it fails the gate once it lifts the
+best sample over a ceiling. An increase smaller than the distance from the
+best samples to the ceiling, or one that only some fixtures incur, can pass:
+at 89 to 95, eight more allocations on every Commit would still pass the
+ceiling of 105. The gates count the allocations of the whole test binary, so each measurement starts after a
 garbage collection; a collection that earlier tests leave pending would
 otherwise add to a figure. No collection runs during a measurement either.
 A collection empties the caches of `sync.Pool`, and the measured operation
@@ -150,20 +153,21 @@ from listed Hive keys with zero manifest `Get` calls when indexed, and uses
 `PrefixLister` in `ListDatasets` (`O(D)` instead of `O(N)`). A toolchain or
 dependency upgrade that moves the figures resets the ceilings in the
 upgrade's pull request. `task gates` runs each gate three times and reports
-the ceilings that each run calls for, with the byte figure already rounded. A
+the ceilings that each run's best sample calls for, with the byte figure
+already rounded. A
 byte figure near a multiple of 64 can round to either side, so a ceiling is
 reset to the highest figure that a gate reports.
 
-Two gates vary between measurements. Under Go 1.27, `encoding/json` uses
-its v2 implementation, and in a few percent of measurements the Dataset
-Read and Volume ReadAt paths allocate two more objects per run (and the
-corresponding bytes). The variation occurs between repetitions within one
-test process, so `go test -count=120` observes it; with
-`GOEXPERIMENT=nojsonv2` every figure is identical across the 120
-repetitions, so the variation lies in the standard library, not in Lode.
-The ceilings of those two gates are therefore the higher figures; `task
-gates` reports the lower ones in most repetitions, and a ceiling reset uses
-the highest figure observed across `go test -count=120`.
+Single samples vary for the reason given at the top of this section. Under
+Go 1.27, `encoding/json` uses its v2 implementation; in a few percent of
+single samples the Dataset Read and Volume ReadAt paths allocate two more
+objects per run, and with `GOEXPERIMENT=nojsonv2` every figure is identical,
+so the variation lies in the standard library, not in Lode. The Read and
+ReadAt ceilings still carry that two-allocation allowance from when each
+gate measured one sample. The gate now enforces the best of ten samples, so
+a ceiling reset uses the highest best-sample figure that the gate reports
+across `go test -count=120`, the statistic the gate enforces; the best
+sample rarely shows a collision that only a single sample would.
 
 ### S3 (Docker-local)
 
