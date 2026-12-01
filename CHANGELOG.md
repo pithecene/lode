@@ -26,7 +26,7 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Inspection and readers can disagree on completeness**: a migration interrupted after its activation commits and before `index-complete.json` exists leaves a dataset that `inspect.VerifyDataset` reports `IndexComplete`, because the committed head records a complete index. That report is structural. A Hive dataset's `IndexComplete` returns false until the marker exists, and a `RequireComplete` listing returns `ErrIndexIncomplete`. Running `maintain.MigrateIndexFirst` again writes the marker. `docs/BENCHMARKS.md` § Migration restart describes the state.
 - **Inspection verifies no data object checksum**: `inspect.VerifyDataset` reads manifests, partition references, tombstones, and the index marker. A healthy report shows structural consistency, not the integrity of data object bytes.
-- **Migration restarts are qualified on local stores only**: restarts after an interruption at each publication boundary of `maintain.MigrateIndexFirst` complete the migration on the memory and filesystem stores. No remote object store has been qualified for those restarts.
+- **Migration restart evidence covers local stores only**: a `maintain.MigrateIndexFirst` restart after an interruption at each publication boundary completes the migration on the memory and filesystem stores. No evidence yet covers those restarts on a remote object store.
 
 ### Upgrade Notes
 
