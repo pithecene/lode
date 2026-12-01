@@ -75,7 +75,7 @@ instead of by number.
 - **Integration date:** 2026-02-10 (indirect: writes through Quarry's embedded Lode)
 - **Contact:** @pithecene
 - **Usage profile:** Dataset
-- **Storage backend:** Cloudflare R2 via the S3 adapter
+- **Storage backend:** Cloudflare R2 via the S3 adapter through the October audit. The November migration ran on another S3-compatible backend, to which the consumer had transferred the dataset (owner report, 2026-12-01).
 - **Status:** Active production since 2026-02-07. Migrated to manifest format `1.3.0` with Quarry v0.21.0 and Lode v0.19.0 (2026-11). The October audit covers Quarry 0.13.4 with Lode v0.9.0 (CAS + retry since 2026-03-08).
 - **Visibility:** Private (alias under the privacy rule)
 - **Last audited:** 2026-10-20: full-history read-only audit, [`dogfood_audit_2026-10.md`](dogfood_audit_2026-10.md)
@@ -84,8 +84,9 @@ instead of by number.
 4.73M events persisted, 143k referenced data objects (1.78 GB), 32,830
 partitions, one dataset on R2.
 
-**Migration (consumer report, 2026-11):** `maintain.MigrateIndexFirst`
-promoted 5,808 manifests and backfilled 144,158 partition references in
+**Migration (consumer report, 2026-11):** On the S3-compatible backend
+that now holds the dataset, not the R2 store of the October audit,
+`maintain.MigrateIndexFirst` promoted 5,808 manifests and backfilled 144,158 partition references in
 7,120 s. `inspect.VerifyDataset` then reported 96,957 committed snapshots,
 zero structural issues, zero missing references, and 48,101 orphan objects,
 in 3,391 s. A five-event run that took 1,027 s to retrieve before the
@@ -264,7 +265,7 @@ real data. The criteria of this section remain unmet.
 ### 6. S3 Backend Verification
 
 - [ ] AWS S3 used for Dataset writes/reads during dogfooding with no adapter errors (Volume half moved to §4, D9)
-  - **Status:** Not met. Dogfooding exercises only R2, and write failures are unclassified.
+  - **Status:** Not met. Dogfooding exercises only non-AWS S3-compatible services: R2 through the October audit, and another S3-compatible backend for the November migration. Write failures are unclassified.
   - **Evidence:** Reads showed 0 errors over ~0.5M `GetObject` calls and the full listing during the audit. Quarry recorded `lode_write_failure` at 1.8% of writes since May without classification (F7), so the evidence neither rules adapter errors in nor rules them out. (2026-10-20, private-A)
   - **Issue:** none
 
