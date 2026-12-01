@@ -97,12 +97,14 @@ func isMarker(key string) bool { return key == budgetGrammar.IndexCompletePath(b
 func isLatest(key string) bool { return key == budgetGrammar.LatestPointerPath(budgetDataset) }
 
 // publicationBoundaries are the interruptions L-O04 qualifies, in the order a
-// migration reaches them. markerWritten marks the boundaries after which the
-// index marker may already exist, so the interrupted state may be complete.
+// migration reaches them. completeAllowed marks the boundaries after the
+// activation commits: its head records partition_index "complete", which
+// Lode accepts as index completeness with or without the marker, so the
+// interrupted state may truthfully be complete.
 var publicationBoundaries = []struct {
-	name          string
-	fault         boundaryFault
-	markerWritten bool
+	name            string
+	fault           boundaryFault
+	completeAllowed bool
 }{
 	{name: "promotion put fails", fault: boundaryFault{op: "Put", match: isCanonicalManifest, nth: 1}},
 	{name: "promotion put applied, answer lost", fault: boundaryFault{op: "Put", match: isCanonicalManifest, nth: 1, applied: true}},
@@ -110,8 +112,8 @@ var publicationBoundaries = []struct {
 	{name: "reference put applied, answer lost", fault: boundaryFault{op: "Put", match: isReference, nth: 1, applied: true}},
 	{name: "activation staged, compare-and-swap fails", fault: boundaryFault{op: "CAS", match: isLatest, nth: 1}},
 	{name: "activation compare-and-swap applied, answer lost", fault: boundaryFault{op: "CAS", match: isLatest, nth: 1, applied: true}},
-	{name: "activation committed, marker put fails", fault: boundaryFault{op: "Put", match: isMarker, nth: 1}},
-	{name: "marker put applied, answer lost", fault: boundaryFault{op: "Put", match: isMarker, nth: 1, applied: true}, markerWritten: true},
+	{name: "activation committed, marker put fails", fault: boundaryFault{op: "Put", match: isMarker, nth: 1}, completeAllowed: true},
+	{name: "marker put applied, answer lost", fault: boundaryFault{op: "Put", match: isMarker, nth: 1, applied: true}, completeAllowed: true},
 }
 
 // restartBackends copy the fixture into each store a migration runs on.
@@ -164,8 +166,8 @@ func captureState(t *testing.T, store lode.Store, layout lode.Layout) datasetSta
 // on the same store completes it. The rerun keeps the original committed
 // snapshots, adding only one activation; keeps every data object byte for
 // byte; leaves a valid marker and a complete index; never activates twice;
-// and the interrupted state never claims a complete index before the marker
-// exists.
+// and no interrupted state claims a complete index before the activation
+// commits.
 func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 	t.Parallel()
 	for _, backend := range restartBackends {
@@ -183,7 +185,7 @@ func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 				if !faulty.hit {
 					t.Fatalf("the migration never reached the boundary (%+v, %v)", first, firstErr)
 				}
-				assertInterruptedState(t, store, b.markerWritten, firstErr)
+				assertInterruptedState(t, store, b.completeAllowed, firstErr)
 
 				second, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), budgetDataset)
 				if err != nil {
@@ -199,8 +201,8 @@ func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 // assertInterruptedState checks the store after the interrupted call: an
 // interruption fails the call, unless the activation's swap applied and the
 // history engine confirmed it, and no state before the marker write reports
-// a complete index.
-func assertInterruptedState(t *testing.T, store lode.Store, markerWritten bool, firstErr error) {
+// a complete index before the activation commits.
+func assertInterruptedState(t *testing.T, store lode.Store, completeAllowed bool, firstErr error) {
 	t.Helper()
 	if firstErr != nil && !errors.Is(firstErr, errInterrupted) {
 		t.Fatalf("interrupted migration failed with %v, want the injected interruption", firstErr)
@@ -209,8 +211,8 @@ func assertInterruptedState(t *testing.T, store lode.Store, markerWritten bool, 
 	if err != nil {
 		t.Fatalf("VerifyDataset after the interruption = %v", err)
 	}
-	if firstErr != nil && !markerWritten && (rep.IndexComplete || rep.IndexMarkerPresent) {
-		t.Fatalf("interrupted state reports a complete index before the marker: %+v", rep)
+	if firstErr != nil && !completeAllowed && (rep.IndexComplete || rep.IndexMarkerPresent) {
+		t.Fatalf("interrupted state reports a complete index before the activation commits: %+v", rep)
 	}
 }
 
@@ -255,5 +257,44 @@ func assertRestartedState(t *testing.T, store lode.Store, layout lode.Layout, be
 	again, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(store), budgetDataset)
 	if err != nil || !again.AlreadyMigrated || again.ActivationSnapshotID != "" {
 		t.Fatalf("migration after the restart = %+v, %v; want already migrated", again, err)
+	}
+}
+
+// A restart repeats the whole scan and retries every write the interrupted
+// call had not confirmed, but no more writes than an uninterrupted
+// migration makes: objects already written are found present (a Put that
+// reports ErrPathExists, then a Get that compares bytes), and the activation
+// commits once. The test logs both budgets for docs/BENCHMARKS.md
+// § Migration restart.
+func TestMigrateIndexFirst_RestartCost(t *testing.T) {
+	t.Parallel()
+	for _, b := range publicationBoundaries {
+		t.Run(b.name, func(t *testing.T) {
+			fx := buildBudgetFixture(t, restartSpec)
+			full := newBudgetStore(cloneStore(t, fx.store), 0)
+			fullBudget := full.measure(func() {
+				if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](full), budgetDataset); err != nil {
+					t.Fatal(err)
+				}
+			})
+			store := cloneStore(t, fx.store)
+			faulty := &boundaryStore{Store: store, fault: b.fault}
+			_, firstErr := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](faulty), budgetDataset)
+			rerun := newBudgetStore(store, 0)
+			rerunBudget := rerun.measure(func() {
+				if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](rerun), budgetDataset); err != nil {
+					t.Fatal(err)
+				}
+			})
+			t.Logf("uninterrupted: %s", fullBudget)
+			t.Logf("rerun (first call err=%v): %s", firstErr, rerunBudget)
+			if rerunBudget.Stats.Lists < fullBudget.Stats.Lists {
+				t.Errorf("rerun listed %d times, uninterrupted %d: a restart repeats the scan", rerunBudget.Stats.Lists, fullBudget.Stats.Lists)
+			}
+			if rerunBudget.Stats.Puts > fullBudget.Stats.Puts || rerunBudget.Stats.CAS > fullBudget.Stats.CAS {
+				t.Errorf("rerun wrote more than an uninterrupted migration: puts %d > %d or swaps %d > %d",
+					rerunBudget.Stats.Puts, fullBudget.Stats.Puts, rerunBudget.Stats.CAS, fullBudget.Stats.CAS)
+			}
+		})
 	}
 }
