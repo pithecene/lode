@@ -1,6 +1,8 @@
 package datasetscan
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -173,4 +175,43 @@ func (r *Reporter) emit(e Event) {
 	}
 	e.Elapsed = time.Since(r.start)
 	r.fn(e)
+}
+
+// kindNames spells each event kind as the public progress packages do.
+var kindNames = map[EventKind]string{
+	EventPhaseStarted:  "phase-started",
+	EventProgress:      "progress",
+	EventPhaseFinished: "phase-finished",
+	EventFinished:      "finished",
+}
+
+// Name is the event kind's public name.
+func (k EventKind) Name() string { return kindNames[k] }
+
+// Outcome names how a call that reported progress ended: "completed" for no
+// error, "canceled" for a context cancellation or deadline, and "failed"
+// otherwise.
+func Outcome(err error) string {
+	switch {
+	case err == nil:
+		return "completed"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "canceled"
+	default:
+		return "failed"
+	}
+}
+
+// Flush reports the current step's count if it has advanced since the last
+// report, so a step that ends early or below its total still shows its
+// confirmed work.
+func (r *Reporter) Flush() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done != r.reported {
+		r.emitProgress()
+	}
 }

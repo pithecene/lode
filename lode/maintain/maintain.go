@@ -55,6 +55,10 @@ type config struct {
 	targetHead  lode.SnapshotID
 	concurrency int
 	retry       retry.Config
+	progress    func(ProgressEvent)
+	// reporter delivers progress during one MigrateIndexFirst call; nil when
+	// the caller set no WithProgress.
+	reporter *datasetscan.Reporter
 }
 
 type optionFunc func(*config) error
@@ -172,10 +176,14 @@ type RecoveryReport struct {
 	DryRun         bool
 }
 
+// prepareStore applies opts, checks them with accept when it is not nil, and
+// only then opens the store, so an option the operation refuses never runs
+// the factory.
 func prepareStore[S lode.Store](
 	factory lode.Factory[S],
 	id lode.DatasetID,
 	opts []Option,
+	accept func(config) error,
 ) (config, lode.Store, error) {
 	cfg := config{concurrency: datasetscan.DefaultConcurrency, retry: retry.Default()}
 	store, err := datasetscan.ResolveStore("maintain", factory, id, func() error {
@@ -187,7 +195,10 @@ func prepareStore[S lode.Store](
 				return err
 			}
 		}
-		return nil
+		if accept == nil {
+			return nil
+		}
+		return accept(cfg)
 	})
 	if err != nil {
 		return cfg, nil, err
@@ -195,22 +206,24 @@ func prepareStore[S lode.Store](
 	return cfg, store, nil
 }
 
-func putIdempotent(ctx context.Context, store lode.Store, key string, data []byte) error {
-	err := store.Put(ctx, key, bytes.NewReader(data))
+// putIdempotent writes data at key, accepting an object already there with the
+// same bytes. wrote reports whether this call created the object.
+func putIdempotent(ctx context.Context, store lode.Store, key string, data []byte) (wrote bool, err error) {
+	err = store.Put(ctx, key, bytes.NewReader(data))
 	if err == nil {
-		return nil
+		return true, nil
 	}
 	if !errors.Is(err, lode.ErrPathExists) {
-		return err
+		return false, err
 	}
 	existing, rErr := datasetscan.ReadBytes(ctx, store, key)
 	if rErr != nil {
-		return rErr
+		return false, rErr
 	}
 	if !bytes.Equal(existing, data) {
-		return fmt.Errorf("lode: object %s already exists with divergent bytes: %w", key, lode.ErrPathExists)
+		return false, fmt.Errorf("lode: object %s already exists with divergent bytes: %w", key, lode.ErrPathExists)
 	}
-	return nil
+	return false, nil
 }
 
 const maintainFenceTimeout = 10 * time.Second
@@ -262,7 +275,7 @@ func completeStagedCommit(
 			}
 			refKey := g.ReferencePathInPartition(string(ds), string(staged.ID), part)
 			written = append(written, refKey)
-			if err := putIdempotent(ctx, store, refKey, refBytes); err != nil {
+			if _, err := putIdempotent(ctx, store, refKey, refBytes); err != nil {
 				writeErr = err
 				break
 			}
@@ -271,7 +284,7 @@ func completeStagedCommit(
 	if writeErr == nil {
 		canonKey := g.ManifestPath(string(ds), string(staged.ID))
 		written = append(written, canonKey)
-		writeErr = putIdempotent(ctx, store, canonKey, staged.RawBytes)
+		_, writeErr = putIdempotent(ctx, store, canonKey, staged.RawBytes)
 	}
 	if rErr := reconcileMaintainRemoval(ctx, store, pointerKey, written, writeErr); rErr != nil {
 		if errors.Is(rErr, lode.ErrRemoved) {

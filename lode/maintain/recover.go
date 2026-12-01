@@ -39,7 +39,7 @@ func RecoverHead[S lode.Store](
 	id lode.DatasetID,
 	opts ...Option,
 ) (*RecoveryReport, error) {
-	cfg, store, err := prepareStore(factory, id, opts)
+	cfg, store, err := prepareStore(factory, id, opts, rejectProgress)
 	if err != nil {
 		return nil, err
 	}
@@ -287,4 +287,12 @@ func selectUniqueLineageTip(
 		return candidates[0], nil
 	}
 	return "", fmt.Errorf("lode: dataset %s has ambiguous candidate heads %v; pass maintain.WithTargetHead: %w", inv.DatasetID, candidates, lode.ErrHeadUncommitted)
+}
+
+// rejectProgress refuses WithProgress, which reports MigrateIndexFirst only.
+func rejectProgress(cfg config) error {
+	if cfg.progress != nil {
+		return validate.Argument("maintain: WithProgress applies to MigrateIndexFirst, not RecoverHead")
+	}
+	return nil
 }

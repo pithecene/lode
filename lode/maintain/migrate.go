@@ -41,16 +41,23 @@ func MigrateIndexFirst[S lode.Store](
 	id lode.DatasetID,
 	opts ...Option,
 ) (*MigrationReport, error) {
-	cfg, store, err := prepareStore(factory, id, opts)
+	cfg, store, err := prepareStore(factory, id, opts, nil)
 	if err != nil {
 		return nil, err
 	}
+	cfg.reporter = newReporter(cfg.progress, cfg.dryRun)
+	rep, err := migrate(ctx, store, id, cfg)
+	cfg.reporter.Finish(err)
+	return rep, err
+}
+
+func migrate(ctx context.Context, store lode.Store, id lode.DatasetID, cfg config) (*MigrationReport, error) {
 	inv, err := scanForMigration(ctx, store, id, cfg)
 	if err != nil {
 		return nil, err
 	}
 	rep := &MigrationReport{DatasetID: id, HeadID: inv.HeadID, DryRun: cfg.dryRun}
-	if err := settleTombstonedSnapshots(ctx, store, inv, cfg.dryRun, rep); err != nil {
+	if err := settleTombstonedSnapshots(ctx, store, inv, cfg, rep); err != nil {
 		return rep, err
 	}
 	if !inv.Partitioned {
@@ -65,7 +72,7 @@ func scanForMigration(
 	id lode.DatasetID,
 	cfg config,
 ) (*datasetscan.Inventory, error) {
-	inv, err := datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
+	inv, err := datasetscan.ScanWithProgress(ctx, store, id, cfg.flat, cfg.concurrency, cfg.reporter)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +83,7 @@ func scanForMigration(
 		if err := completeStagedCommit(ctx, store, inv.Grammar, id, inv.StagedHead); err != nil {
 			return nil, err
 		}
-		inv, err = datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
+		inv, err = datasetscan.ScanWithProgress(ctx, store, id, cfg.flat, cfg.concurrency, cfg.reporter)
 		if err != nil {
 			return nil, err
 		}
@@ -96,21 +103,25 @@ func settleTombstonedSnapshots(
 	ctx context.Context,
 	store lode.Store,
 	inv *datasetscan.Inventory,
-	dryRun bool,
+	cfg config,
 	rep *MigrationReport,
 ) error {
-	for _, id := range inv.IncompleteExpiries {
-		if id == inv.HeadID {
-			continue
+	ids := slices.DeleteFunc(slices.Clone(inv.IncompleteExpiries), func(id lode.SnapshotID) bool { return id == inv.HeadID })
+	cfg.reporter.BeginPhase(datasetscan.Phase(PhaseSettleExpiries))
+	cfg.reporter.BeginStep(datasetscan.Step(StepSettledSnapshots), len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return endPhaseOn(ctx, cfg, err)
 		}
-		if !dryRun {
+		if !cfg.dryRun {
 			if err := deleteTombstonedArtifacts(ctx, store, inv, id); err != nil {
-				return err
+				return endPhaseOn(ctx, cfg, err)
 			}
 		}
 		rep.SettledSnapshots = append(rep.SettledSnapshots, id)
+		cfg.reporter.Advance(1)
 	}
-	return nil
+	return endPhaseOn(ctx, cfg, nil)
 }
 
 func deleteTombstonedArtifacts(ctx context.Context, store lode.Store, inv *datasetscan.Inventory, id lode.SnapshotID) error {
@@ -151,9 +162,14 @@ func migrateUnpartitioned(
 		return rep, nil
 	}
 	if cfg.dryRun {
-		return rep, nil
+		return rep, plannedPhase(ctx, cfg, PhaseActivation, StepActivationCommit, true)
 	}
-	actID, err := commitActivation(ctx, store, inv, cfg, nil, codecDesc)
+	var actID lode.SnapshotID
+	err = countedPhase(cfg, PhaseActivation, StepActivationCommit, func() (bool, error) {
+		var cErr error
+		actID, cErr = commitActivation(ctx, store, inv, cfg, nil, codecDesc)
+		return cErr == nil, cErr
+	})
 	if err != nil {
 		return rep, err
 	}
@@ -186,7 +202,7 @@ func migrateHive(
 		return rep, err
 	}
 	if cfg.dryRun {
-		return rep, nil
+		return rep, planHiveActivation(ctx, cfg, inv, head, rep)
 	}
 	return activateHiveIndex(ctx, store, inv, cfg, keys, codecDesc, rep)
 }
@@ -237,17 +253,22 @@ func activateHiveIndex(
 ) (*MigrationReport, error) {
 	head := inv.HeadManifest
 	if isHeadAlreadyIndexComplete(head, rep) {
-		if err := writeIndexCompleteMarker(ctx, store, inv.Grammar, inv.DatasetID, head.SnapshotID); err != nil {
+		if err := writeMarkerPhase(ctx, store, inv, cfg, head.SnapshotID); err != nil {
 			return rep, err
 		}
 		rep.HeadID = head.SnapshotID
 		return rep, nil
 	}
-	actID, err := commitActivation(ctx, store, inv, cfg, keys, codecDesc)
+	var actID lode.SnapshotID
+	err := countedPhase(cfg, PhaseActivation, StepActivationCommit, func() (bool, error) {
+		var cErr error
+		actID, cErr = commitActivation(ctx, store, inv, cfg, keys, codecDesc)
+		return cErr == nil, cErr
+	})
 	if err != nil {
 		return rep, err
 	}
-	if err := writeIndexCompleteMarker(ctx, store, inv.Grammar, inv.DatasetID, actID); err != nil {
+	if err := writeMarkerPhase(ctx, store, inv, cfg, actID); err != nil {
 		return rep, err
 	}
 	rep.ActivationSnapshotID = actID
@@ -282,26 +303,36 @@ func applyFencedBatches[T any](
 	ctx context.Context,
 	store lode.Store,
 	pointerKey string,
-	concurrency int,
+	cfg config,
 	items []T,
-	dryRun bool,
 	prepare func(T) (fencedBatch, error),
 ) (int, error) {
-	if dryRun {
+	if cfg.dryRun {
 		total := 0
 		for _, item := range items {
+			// Planning makes no store call, so only this check stops it.
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
 			b, err := prepare(item)
 			if err != nil {
 				return 0, err
 			}
 			total += len(b.targets)
+			cfg.reporter.Advance(len(b.targets))
 		}
 		return total, nil
 	}
 	var written atomic.Int64
-	err := datasetscan.RunParallel(ctx, concurrency, items, func(wCtx context.Context, _ int, item T) error {
-		n, bErr := writeFencedBatch(wCtx, store, pointerKey, item, prepare)
+	err := datasetscan.RunParallel(ctx, cfg.concurrency, items, func(wCtx context.Context, _ int, item T) error {
+		n, created, bErr := writeFencedBatch(wCtx, store, pointerKey, item, prepare)
 		written.Add(int64(n))
+		// Only objects this call created count: an object already present with
+		// the same bytes counts in the report but was not written now. A failed
+		// batch reports none to the report but still counts its creations,
+		// unless a removal or a moot liveness check started cleaning them up;
+		// such a batch counts none, even if its cleanup failed.
+		cfg.reporter.Advance(created)
 		return bErr
 	})
 	return int(written.Load()), err
@@ -313,40 +344,50 @@ func writeFencedBatch[T any](
 	pointerKey string,
 	item T,
 	prepare func(T) (fencedBatch, error),
-) (int, error) {
+) (n, created int, err error) {
 	b, err := prepare(item)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	ok, err := b.live(ctx)
 	if err != nil || !ok {
-		return 0, err
+		return 0, 0, err
 	}
 	writtenKeys := make([]string, 0, len(b.targets))
 	var putErr error
 	for _, t := range b.targets {
 		writtenKeys = append(writtenKeys, t.key)
-		if err := putIdempotent(ctx, store, t.key, t.payload); err != nil {
+		wrote, err := putIdempotent(ctx, store, t.key, t.payload)
+		if err != nil {
 			putErr = err
 			break
 		}
+		if wrote {
+			created++
+		}
 	}
 	if rErr := reconcileMaintainRemoval(ctx, store, pointerKey, writtenKeys, putErr); rErr != nil {
-		return 0, rErr
+		// A removal deleted this batch's writes; any other failure leaves the
+		// objects created before it in place, and they still count.
+		if errors.Is(rErr, lode.ErrRemoved) {
+			return 0, 0, rErr
+		}
+		return 0, created, rErr
 	}
 	stillOk, err := b.live(ctx)
 	if err != nil {
-		return 0, err
+		// No cleanup ran, so the objects this call created remain.
+		return 0, created, err
 	}
 	if !stillOk {
 		for _, k := range writtenKeys {
 			if dErr := deleteIgnoreAbsent(ctx, store, k); dErr != nil {
-				return 0, dErr
+				return 0, 0, dErr
 			}
 		}
-		return 0, nil
+		return 0, 0, nil
 	}
-	return len(b.targets), nil
+	return len(b.targets), created, nil
 }
 
 func promotePreCanonical(
@@ -358,7 +399,9 @@ func promotePreCanonical(
 ) error {
 	ds := string(inv.DatasetID)
 	pointer := inv.Grammar.LatestPointerPath(ds)
-	n, err := applyFencedBatches(ctx, store, pointer, cfg.concurrency, inv.PreCanonical, cfg.dryRun, func(pc datasetscan.PreCanonical) (fencedBatch, error) {
+	cfg.reporter.BeginPhase(datasetscan.Phase(PhasePromoteManifests))
+	cfg.reporter.BeginStep(datasetscan.Step(StepPromotedManifests), len(inv.PreCanonical))
+	n, err := applyFencedBatches(ctx, store, pointer, cfg, inv.PreCanonical, func(pc datasetscan.PreCanonical) (fencedBatch, error) {
 		tombKey := inv.Grammar.TombstonePath(ds, string(pc.ID))
 		return fencedBatch{
 			targets: []keyPayload{{key: inv.Grammar.ManifestPath(ds, string(pc.ID)), payload: pc.RawBytes}},
@@ -369,7 +412,7 @@ func promotePreCanonical(
 		}, nil
 	})
 	rep.PromotedManifests += n
-	return err
+	return endPhaseOn(ctx, cfg, err)
 }
 
 type snapMissingRefs struct {
@@ -403,7 +446,9 @@ func backfillReferences(
 	ds := string(inv.DatasetID)
 	pointer := inv.Grammar.LatestPointerPath(ds)
 	grouped := groupMissingRefs(inv.MissingRefs)
-	n, err := applyFencedBatches(ctx, store, pointer, cfg.concurrency, grouped, cfg.dryRun, func(sr snapMissingRefs) (fencedBatch, error) {
+	cfg.reporter.BeginPhase(datasetscan.Phase(PhaseBackfillReferences))
+	cfg.reporter.BeginStep(datasetscan.Step(StepBackfilledReferences), len(inv.MissingRefs))
+	n, err := applyFencedBatches(ctx, store, pointer, cfg, grouped, func(sr snapMissingRefs) (fencedBatch, error) {
 		targets := make([]keyPayload, 0, len(sr.parts))
 		for _, part := range sr.parts {
 			refBytes, rErr := partref.EncodeReference(ds, string(sr.id), part)
@@ -422,7 +467,23 @@ func backfillReferences(
 		}, nil
 	})
 	rep.BackfilledReferences += n
-	return err
+	return endPhaseOn(ctx, cfg, err)
+}
+
+// endPhaseOn reports the step's last unreported count, then the phase's
+// completion when its work returned no error and the context has not ended,
+// and passes the error through. A phase whose last item made no store call
+// would otherwise report a completion after a cancellation.
+func endPhaseOn(ctx context.Context, cfg config, err error) error {
+	cfg.reporter.Flush()
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cfg.reporter.EndPhase()
+	return nil
 }
 
 func resolveHiveKeys(inv *datasetscan.Inventory) ([]string, error) {
@@ -599,7 +660,7 @@ func stageActivationBlob(
 		leaf = fmt.Sprintf("attempt-%d-%s", attempt, leaf)
 	}
 	dstKey := inv.Grammar.DataFilePath(string(inv.DatasetID), string(actID), "", leaf)
-	if err := putIdempotent(ctx, store, dstKey, raw); err != nil {
+	if _, err := putIdempotent(ctx, store, dstKey, raw); err != nil {
 		return nil, "", err
 	}
 	ref := lode.ObjectRef{Path: dstKey, SizeBytes: int64(len(raw)), Checksum: src.Checksum}
@@ -742,15 +803,72 @@ func writeIndexCompleteMarker(
 	g datasetlayout.Grammar,
 	ds lode.DatasetID,
 	throughID lode.SnapshotID,
-) error {
+) (wrote bool, err error) {
 	data, err := partref.EncodeIndexComplete(string(ds), lode.PublicationProtocolIndexFirst, string(throughID), time.Now().UTC())
 	if err != nil {
-		return err
+		return false, err
 	}
 	markerKey := g.IndexCompletePath(string(ds))
 	putErr := store.Put(ctx, markerKey, bytes.NewReader(data))
+	// An existing marker satisfies the migration, but this call wrote nothing.
+	wrote = putErr == nil
 	if errors.Is(putErr, lode.ErrPathExists) {
 		putErr = nil
 	}
-	return reconcileMaintainRemoval(ctx, store, g.LatestPointerPath(string(ds)), []string{markerKey}, putErr)
+	return wrote, reconcileMaintainRemoval(ctx, store, g.LatestPointerPath(string(ds)), []string{markerKey}, putErr)
+}
+
+// countedPhase runs one unit of work as its own phase, counting it when the
+// work reports that it wrote. A write that a later check failed still counts,
+// unless a dataset removal deleted it, and the phase then reports no
+// completion. Completion is not gated on the context: once the work returns
+// without error its write has happened.
+func countedPhase(cfg config, phase Phase, step Step, work func() (bool, error)) error {
+	cfg.reporter.BeginPhase(datasetscan.Phase(phase))
+	cfg.reporter.BeginStep(datasetscan.Step(step), 1)
+	wrote, err := work()
+	if wrote && !errors.Is(err, lode.ErrRemoved) {
+		cfg.reporter.Advance(1)
+	}
+	if err != nil {
+		return err
+	}
+	cfg.reporter.EndPhase()
+	return nil
+}
+
+// plannedPhase reports, in a dry run, the phase that a live run would execute,
+// counting its one unit when the live run would create it, without doing the
+// work. No write happens, so a cancellation stops it before it completes.
+func plannedPhase(ctx context.Context, cfg config, phase Phase, step Step, creates bool) error {
+	cfg.reporter.BeginPhase(datasetscan.Phase(phase))
+	cfg.reporter.BeginStep(datasetscan.Step(step), 1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if creates {
+		cfg.reporter.Advance(1)
+	}
+	// The count's callback can cancel too, so the phase completes only if the
+	// context is still live after it.
+	return endPhaseOn(ctx, cfg, nil)
+}
+
+func writeMarkerPhase(ctx context.Context, store lode.Store, inv *datasetscan.Inventory, cfg config, through lode.SnapshotID) error {
+	return countedPhase(cfg, PhaseIndexMarker, StepIndexMarkerWrite, func() (bool, error) {
+		return writeIndexCompleteMarker(ctx, store, inv.Grammar, inv.DatasetID, through)
+	})
+}
+
+// planHiveActivation reports, in a dry run, the activation and marker phases
+// that a live run would execute: the marker alone when the head is already
+// index complete, as activateHiveIndex decides. A marker the scan found
+// present would not be created, as the live writer's ErrPathExists shows.
+func planHiveActivation(ctx context.Context, cfg config, inv *datasetscan.Inventory, head *lode.Manifest, rep *MigrationReport) error {
+	if !isHeadAlreadyIndexComplete(head, rep) {
+		if err := plannedPhase(ctx, cfg, PhaseActivation, StepActivationCommit, true); err != nil {
+			return err
+		}
+	}
+	return plannedPhase(ctx, cfg, PhaseIndexMarker, StepIndexMarkerWrite, !inv.IndexMarkerPresent)
 }
