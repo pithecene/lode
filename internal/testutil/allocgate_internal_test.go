@@ -10,32 +10,35 @@ import (
 func TestViolations_HoldEveryFixtureToBothCeilings(t *testing.T) {
 	t.Parallel()
 	g := AllocGate{Name: "Commit", Allocs: 105, Bytes: 284_160}
-	ordinary := []gateSample{
-		{fixture: "seed 1", allocs: 100, bytes: 260_000},
-		{fixture: "seed 2", allocs: 97, bytes: 261_000},
-	}
+	ok1 := gateSample{fixture: "seed 1", allocs: 100, bytes: 260_000}
+	ok2 := gateSample{fixture: "seed 2", allocs: 97, bytes: 261_000}
 	cases := []struct {
 		name    string
-		outlier gateSample
+		samples []gateSample
 		want    []string
 	}{
 		{
 			name:    "exactly at both ceilings",
-			outlier: gateSample{fixture: "seed 75", allocs: 105, bytes: 284_160},
+			samples: []gateSample{ok1, ok2, {fixture: "seed 75", allocs: 105, bytes: 284_160}},
 		},
 		{
 			name:    "one fixture over the allocation ceiling",
-			outlier: gateSample{fixture: "seed 75", allocs: 106, bytes: 260_000},
+			samples: []gateSample{ok1, ok2, {fixture: "seed 75", allocs: 106, bytes: 260_000}},
 			want:    []string{"Commit (seed 75): 106 allocations per run, ceiling 105"},
 		},
 		{
 			name:    "one fixture over the byte ceiling",
-			outlier: gateSample{fixture: "seed 75", allocs: 100, bytes: 284_161},
+			samples: []gateSample{ok1, ok2, {fixture: "seed 75", allocs: 100, bytes: 284_161}},
 			want:    []string{"Commit (seed 75): 284161 bytes allocated per run, ceiling 284160"},
 		},
 		{
+			name:    "a violation before passing fixtures",
+			samples: []gateSample{{fixture: "seed 1", allocs: 106, bytes: 260_000}, ok2, {fixture: "seed 75", allocs: 105, bytes: 284_160}},
+			want:    []string{"Commit (seed 1): 106 allocations per run, ceiling 105"},
+		},
+		{
 			name:    "an unseeded fixture over both ceilings",
-			outlier: gateSample{allocs: 110, bytes: 290_000},
+			samples: []gateSample{{allocs: 110, bytes: 290_000}},
 			want: []string{
 				"Commit: 110 allocations per run, ceiling 105",
 				"Commit: 290000 bytes allocated per run, ceiling 284160",
@@ -44,8 +47,7 @@ func TestViolations_HoldEveryFixtureToBothCeilings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			samples := append(slices.Clone(ordinary), tc.outlier)
-			if got := violations(g, samples); !slices.Equal(got, tc.want) {
+			if got := violations(g, tc.samples); !slices.Equal(got, tc.want) {
 				t.Errorf("violations = %q, want %q", got, tc.want)
 			}
 		})

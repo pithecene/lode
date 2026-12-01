@@ -82,23 +82,20 @@ func RunAllocGates(t *testing.T, gates []AllocGate) {
 	t.Helper()
 	for _, g := range gates {
 		t.Run(g.Name, func(t *testing.T) {
-			samples := measureGate(t, g)
-			for _, v := range violations(g, samples) {
-				t.Error(v)
+			if len(g.Seeds) == 0 {
+				checkSample(t, g, measureSample(t, g))
+				return
 			}
+			runSeededFixtures(t, g)
 		})
 	}
 }
 
-// measureGate measures g's fixtures: one with random hex, or one per seed,
-// each in a subtest whose bubble and seeded randomness end with it.
-func measureGate(t *testing.T, g AllocGate) []gateSample {
+// runSeededFixtures measures g once per seed, each in a subtest whose bubble
+// and seeded randomness end with it and which fails when its fixture exceeds
+// a ceiling, then logs the distribution of the fixtures.
+func runSeededFixtures(t *testing.T, g AllocGate) {
 	t.Helper()
-	if len(g.Seeds) == 0 {
-		s := measureSample(t, g)
-		logCeilings(t, s)
-		return []gateSample{s}
-	}
 	samples := make([]gateSample, 0, len(g.Seeds))
 	for _, seed := range g.Seeds {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
@@ -106,13 +103,22 @@ func measureGate(t *testing.T, g AllocGate) []gateSample {
 				cryptotest.SetGlobalRandom(t, seed)
 				s := measureSample(t, g)
 				s.fixture = fmt.Sprintf("seed %d", seed)
-				logCeilings(t, s)
+				checkSample(t, g, s)
 				samples = append(samples, s)
 			})
 		})
 	}
 	t.Logf("fixture allocations: %s", distribution(samples))
-	return samples
+}
+
+// checkSample logs the ceilings that s calls for and fails t for each
+// ceiling that s exceeds.
+func checkSample(t *testing.T, g AllocGate, s gateSample) {
+	t.Helper()
+	t.Logf("measured ceilings: Allocs: %.0f, Bytes: %d", s.allocs, byteCeiling(s.bytes))
+	for _, v := range violations(g, []gateSample{s}) {
+		t.Error(v)
+	}
 }
 
 // violations returns one message for each ceiling that a sample exceeds.
@@ -128,11 +134,6 @@ func violations(g AllocGate, samples []gateSample) []string {
 		}
 	}
 	return out
-}
-
-func logCeilings(t *testing.T, s gateSample) {
-	t.Helper()
-	t.Logf("measured ceilings: Allocs: %.0f, Bytes: %d", s.allocs, byteCeiling(s.bytes))
 }
 
 // distribution describes the allocation figures of samples by their

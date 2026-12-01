@@ -192,8 +192,12 @@ reset to the highest figure that a gate reports. For a seeded gate that is
 the highest figure of its corpus, which every run reproduces. A change that
 moves the figures can also move the highest seed, so a reset measures seeds
 1 to 100 again, by passing the seeds 11 to 100 to `testutil.CorpusSeeds` in
-a local edit of the gate table, and keeps, for each seeded gate, the first
-seed that measures its highest figure.
+a local edit of the gate table. For each seeded gate it keeps the first seed
+that measures the highest allocation figure, and when that seed does not
+also measure the highest rounded byte figure, it adds the first seed that
+does. Today one seed holds both maxima in each gate: Read 24 at 67
+allocations and 9,600 bytes, ReadAt 76 at 29 and 9,216, and Commit 75 at
+105 and 261,696.
 
 Under Go 1.27, `encoding/json` uses its v2 implementation; with
 `GOEXPERIMENT=nojsonv2` the Read and ReadAt figures do not vary with the
