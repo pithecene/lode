@@ -19,7 +19,7 @@ before Lode receives the v1.0 tag.
 ## Current Assessment (2026-11-30)
 
 - **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
-- **Consumer evidence (private-A, 2026-11):** The migration and its structural verification succeeded, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
+- **Consumer evidence (private-A, 2026-11):** The migration completed, its structural verification reported zero issues and zero missing partition references, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
 - **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.3.0` reads `1.0.0`, `1.1.0`, and `1.2.0` datasets with standard internal names.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
@@ -93,7 +93,8 @@ migration took about 1 s after it. An unscoped metrics query timed out at
 300 s, and the consumer stopped a prune dry run after one hour, before it
 finished. Each of those two results gives only a lower bound, a censored
 observation, and shows neither a speedup nor its absence. These figures are
-the consumer's observations, and no one has reproduced them.
+the consumer's observations, and this register holds no independent
+reproduction of them.
 
 | Criterion | Validated | Date | Notes |
 |-----------|:---------:|------|-------|
@@ -185,7 +186,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Issue:** none
 
 - [ ] At least one consumer reading Dataset snapshots back (round-trip) for 2+ weeks
-  - **Status:** Not met. Production reads data objects by path, which skips snapshots, and Quarry's Lode reads have no evidence of 2+ weeks of production use.
+  - **Status:** Not met. No observer has documented two weeks of production Dataset snapshot reads. At the October audit, production read data objects by path, which skips snapshots (audit F8).
   - **Evidence:** `private-A` reads its data back through Lode's on-disk path grammar, not Lode's read API (audit F8). (2026-10-20, private-A) Quarry v0.20.2 reads Dataset records through `Manifests` and `OpenDecompressed`, and no observer has documented two weeks of Quarry reading Dataset snapshots in production. (2026-11-25, quarry)
   - **Evidence:** After the migration to format `1.3.0`, private-A retrieved one five-event run in about 1 s, against 1,027 s before. One retrieval is a smoke read, not the two weeks of downstream snapshot reads that this criterion requires. (2026-11-30, private-A)
   - **Issue:** none
