@@ -43,6 +43,9 @@ func RecoverHead[S lode.Store](
 	if err != nil {
 		return nil, err
 	}
+	if cfg.progress != nil {
+		return nil, validate.Argument("maintain: WithProgress applies to MigrateIndexFirst, not RecoverHead")
+	}
 	inv, err := datasetscan.ScanWithConcurrency(ctx, store, id, cfg.flat, cfg.concurrency)
 	if err != nil {
 		return nil, err

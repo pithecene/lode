@@ -55,6 +55,10 @@ type config struct {
 	targetHead  lode.SnapshotID
 	concurrency int
 	retry       retry.Config
+	progress    func(ProgressEvent)
+	// reporter delivers progress during one MigrateIndexFirst call; nil when
+	// the caller set no WithProgress.
+	reporter *datasetscan.Reporter
 }
 
 type optionFunc func(*config) error

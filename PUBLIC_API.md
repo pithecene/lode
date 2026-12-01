@@ -342,7 +342,41 @@ missing dataset head pointer and returns a `*maintain.RecoveryReport` whose
 `maintain.WithDryRun()`, `maintain.WithMaxConcurrency(n)`,
 `maintain.WithCodecDescription(desc)`, `maintain.WithTargetHead(id)`,
 `maintain.WithRetry(n)`, `maintain.WithRetryBaseDelay(d)`,
-`maintain.WithRetryMaxDelay(d)`, and `maintain.WithRetryJitter(j)`.
+`maintain.WithRetryMaxDelay(d)`, `maintain.WithRetryJitter(j)`, and
+`maintain.WithProgress(fn)`.
+
+`maintain.WithProgress(fn func(maintain.ProgressEvent))` reports the progress
+of one `MigrateIndexFirst` call, on the semantics of `inspect.WithProgress`:
+synchronous calls one at a time, no store call, an unchanged report, and a
+last `maintain.EventFinished` on every call that reads storage. `RecoverHead`
+rejects the option with `ErrInvalidArgument`.
+- `maintain.ProgressEvent` carries `Kind` (`maintain.EventKind`), `Phase`,
+  `Step`, `Done`, `Total`, `DryRun`, `Elapsed`, `Status`, and `Err`.
+- `maintain.EventKind`: `maintain.EventPhaseStarted`, `maintain.EventProgress`,
+  `maintain.EventPhaseFinished`, and `maintain.EventFinished`.
+- `maintain.Phase`, in order: the scan's `maintain.PhaseDiscovery`,
+  `maintain.PhaseMetadata`, and `maintain.PhaseReconciliation` (reported
+  twice when the migration first completes a pending staged head), then
+  `maintain.PhaseSettleExpiries`, `maintain.PhasePromoteManifests`,
+  `maintain.PhaseBackfillReferences`, `maintain.PhaseActivation`, and
+  `maintain.PhaseIndexMarker`.
+- `maintain.Step` names each count's unit: the scan's
+  `maintain.StepHeadPointer`, `maintain.StepListedKeys`,
+  `maintain.StepMetadataObjects`, `maintain.StepPreCanonicalManifests`,
+  `maintain.StepIndexMarkerRead`, `maintain.StepHeadResolution`, and
+  `maintain.StepTombstonesChecked`, then `maintain.StepSettledSnapshots`,
+  `maintain.StepPromotedManifests`, `maintain.StepBackfilledReferences`,
+  `maintain.StepActivationCommit`, and `maintain.StepIndexMarkerWrite`.
+  Writing steps count confirmed writes against a planned total, so a batch
+  that a concurrent expiry or removal makes moot leaves the count below the
+  total. In a dry run they count writes that would happen.
+  `maintain.UnknownTotal` marks a total not yet known.
+- `maintain.Status` on `EventFinished`: `maintain.StatusCompleted` only when
+  `MigrateIndexFirst` returns no error, otherwise `maintain.StatusFailed`
+  (including an activation commit of uncertain outcome) or
+  `maintain.StatusCanceled`.
+- The events observe one migration. A concurrent writer or expiry can change
+  the dataset between two events.
 
 ---
 
