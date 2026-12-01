@@ -177,13 +177,19 @@ type datasetState struct {
 	report  *inspect.DatasetReport
 }
 
-func captureState(t *testing.T, store lode.Store, layout lode.Layout) datasetState {
+// openRestartView opens a read-only view of the fixture dataset in store.
+func openRestartView(t *testing.T, store lode.Store, layout lode.Layout) *lode.RecordView[lode.D] {
 	t.Helper()
 	view, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), budgetDataset, lode.JSONL[lode.D](), lode.WithLayout(layout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	snaps, err := view.Snapshots(t.Context())
+	return view
+}
+
+func captureState(t *testing.T, store lode.Store, layout lode.Layout) datasetState {
+	t.Helper()
+	snaps, err := openRestartView(t, store, layout).Snapshots(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,11 +222,7 @@ func captureState(t *testing.T, store lode.Store, layout lode.Layout) datasetSta
 // RequireComplete. Unlike inspection, it requires the marker.
 func readerIndexComplete(t *testing.T, store lode.Store, layout lode.Layout) bool {
 	t.Helper()
-	view, err := lode.OpenReadOnly(lode.Use(store)).Records(t.Context(), budgetDataset, lode.JSONL[lode.D](), lode.WithLayout(layout))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ok, err := view.IndexComplete(t.Context())
+	ok, err := openRestartView(t, store, layout).IndexComplete(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
