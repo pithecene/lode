@@ -89,22 +89,48 @@ one and a half times.
 holds each hot path of the Dataset and Volume APIs to a ceiling on the
 allocations per operation and on the bytes they allocate, measured on the
 in-memory store with the head known. The gates run in every `go test`
-without the race detector, which adds allocations of its own. Each gate
-measures ten independent samples, each on a freshly prepared operation, and
-passes when one sample meets both ceilings; it reports that sample, or the
-one with the fewest allocations. Snapshot IDs and Volume block paths carry
-random hex, and `encoding/json/v2` caches decoded strings in slots chosen
-by the first and last bytes of each string, so the number of decoded
-strings that collide in that cache varies from one fixture to the
-next. The Volume Commit gate decodes a manifest that grows with every commit, and over 100 runs of one
-build its single-sample figure ranged from 90 to 104 allocations against a
-ceiling of 105. On the Windows runner a single sample reached 107 and 108.
-Over 20 runs the best of ten samples ranged from 89 to 95. A change that
-allocates more raises every sample, so it fails the gate once it lifts the
-best sample over a ceiling. An increase smaller than the distance from the
-best samples to the ceiling, or one that only some fixtures incur, can pass:
-at 89 to 95, eight more allocations on every Commit would still pass the
-ceiling of 105. The gates count the allocations of the whole test binary, so each measurement starts after a
+without the race detector, which adds allocations of its own.
+
+Snapshot IDs and Volume block paths carry random hex, and `encoding/json/v2`
+caches decoded strings in slots chosen by the first and last bytes of each
+string, so the number of decoded strings that collide in that cache varies
+from one fixture to the next. Over 100 runs of one build with random
+fixtures, the Volume Commit gate's figure ranged from 87 to 105 allocations
+against a ceiling of 105, and on the Windows runner it reached 107 and 108.
+The Read, ReadAt, and Commit gates therefore measure a fixed corpus of ten
+fixtures instead. `testing/cryptotest.SetGlobalRandom` seeds `crypto/rand`
+with the seeds 1 to 10 for the duration of each fixture, so production code
+generates its IDs and paths as it always does, from a reproducible source.
+Every fixture must meet both ceilings, and each gate logs the figures of
+all ten. Seeding alone did not make the Commit figure repeatable: the
+decoder pool of `encoding/json/v2` keeps each decoder's string cache, so a
+pooled decoder carried strings from earlier fixtures into the next one.
+Each measurement therefore runs on one processor and starts with two
+garbage collections, which empty every `sync.Pool`. With both controls,
+each of 100 seeds measured the same Commit figure on both of two runs, and
+20 runs of the gates reproduced the figures of all ten fixtures. The seeded
+source allocates a buffer for each read (`crypto/internal/fips140/drbg`), so
+the seeded Commit figure counts one allocation, for the ID of the new
+snapshot, that production does not.
+
+| Seeded gate | Fixture allocations (seeds 1–10) | Over seeds 1–100 |
+|-------------|----------------------------------|------------------|
+| Read of three records | 65 on every fixture | 65, and 67 on 4 seeds |
+| Volume ReadAt within one of ten blocks | 25, and 27 on seeds 1, 6, and 10 | 25 to 29 |
+| Volume Commit of one block onto a small volume | 93 to 100, median 97 | 90 to 105, median 98 |
+
+The corpus fixes each figure, so a change moves every fixture by the
+allocations that it adds. Three allocations added inside `Volume.Commit`
+raised each of the ten fixtures by exactly three, and six allocations added
+to each Commit run lifted the corpus maximum from 100 to 106, over the
+ceiling. An increase fails the gate once it lifts one fixture over a
+ceiling; until the ceilings are lowered to the corpus figures, the Commit
+ceiling of 105 leaves five allocations of headroom over the corpus maximum
+of 100. The Write, StreamWrite, and Decode gates measure one fixture with
+random hex, because their figures did not vary and the seeded source would
+add an allocation for each ID that they generate.
+
+The gates count the allocations of the whole test binary, so each measurement starts after a
 garbage collection; a collection that earlier tests leave pending would
 otherwise add to a figure. No collection runs during a measurement either.
 A collection empties the caches of `sync.Pool`, and the measured operation
@@ -153,22 +179,17 @@ from listed Hive keys with zero manifest `Get` calls when indexed, and uses
 `PrefixLister` in `ListDatasets` (`O(D)` instead of `O(N)`). A toolchain or
 dependency upgrade that moves the figures resets the ceilings in the
 upgrade's pull request. `task gates` runs each gate three times and reports
-the ceilings that each run's best sample calls for, with the byte figure
-already rounded. A
+the ceilings that each measurement calls for, one per fixture for a seeded
+gate, with the byte figure already rounded. A
 byte figure near a multiple of 64 can round to either side, so a ceiling is
-reset to the highest figure that a gate reports.
+reset to the highest figure that a gate reports. For a seeded gate that is
+the highest figure of its corpus, which every run reproduces.
 
-Single samples vary for the reason given at the top of this section. Under
-Go 1.27, `encoding/json` uses its v2 implementation; in a few percent of
-single samples the Dataset Read and Volume ReadAt paths allocate two more
-objects per run, and with `GOEXPERIMENT=nojsonv2` every figure is identical,
-so the variation lies in the standard library, not in Lode. The Read and
-ReadAt ceilings still carry that two-allocation allowance from when each
-gate measured one sample. The gate now enforces the best of ten samples, so
-a ceiling reset uses the highest best-sample figure that the gate reports
-across `go test ./lode ./lode/volume -run '^TestAllocationGates$'
--count=120 -v`, the statistic the gate enforces; the best
-sample rarely shows a collision that only a single sample would.
+Under Go 1.27, `encoding/json` uses its v2 implementation; with
+`GOEXPERIMENT=nojsonv2` the Read and ReadAt figures do not vary with the
+fixture, so the variation lies in the standard library, not in Lode. The
+Read and ReadAt ceilings still carry a two-allocation allowance for a cache
+collision from when those gates measured one random fixture.
 
 ### S3 (Docker-local)
 

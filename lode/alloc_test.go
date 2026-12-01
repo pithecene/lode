@@ -19,7 +19,7 @@ import (
 // the measured 61 for a decoder cache collision (docs/BENCHMARKS.md).
 var allocGates = []testutil.AllocGate{
 	{Name: "Write of three records", Allocs: 68, Bytes: 7360, Setup: gateWrite},
-	{Name: "Read of three records", Allocs: 67, Bytes: 10368, Setup: gateRead},
+	{Name: "Read of three records", Allocs: 67, Bytes: 10368, Setup: gateRead, SeededFixtures: true},
 	{Name: "Blob StreamWrite of one kibibyte", Allocs: 45, Bytes: 8384, Setup: gateStreamWrite},
 	{Name: "Record StreamWrite of three records", Allocs: 80, Bytes: 8320, Setup: gateStreamWriteRecords},
 	{Name: "JSONL Decode of three records", Allocs: 33, Bytes: 5568, Setup: gateDecode},
