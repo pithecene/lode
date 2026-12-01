@@ -91,44 +91,50 @@ allocations per operation and on the bytes they allocate, measured on the
 in-memory store with the head known. The gates run in every `go test`
 without the race detector, which adds allocations of its own.
 
-Snapshot IDs and Volume block paths carry random hex, and `encoding/json/v2`
-caches decoded strings in slots chosen by the first and last bytes of each
-string, so the number of decoded strings that collide in that cache varies
-from one fixture to the next. Over 100 runs of one build with random
-fixtures, the Volume Commit gate's figure ranged from 87 to 105 allocations
-against a ceiling of 105, and on the Windows runner it reached 107 and 108.
-The Read, ReadAt, and Commit gates therefore measure a fixed corpus of ten
-fixtures instead. `testing/cryptotest.SetGlobalRandom` seeds `crypto/rand`
-with the seeds 1 to 10 for the duration of each fixture, so production code
-generates its IDs and paths as it always does, from a reproducible source.
-Every fixture must meet both ceilings, and each gate logs the figures of
-all ten. Seeding alone did not make the Commit figure repeatable: the
-decoder pool of `encoding/json/v2` keeps each decoder's string cache, so a
-pooled decoder carried strings from earlier fixtures into the next one.
-Each measurement therefore runs on one processor and starts with two
-garbage collections, which empty every `sync.Pool`. With both controls,
-each of 100 seeds measured the same Commit figure on both of two runs, and
-20 runs of the gates reproduced the figures of all ten fixtures. The seeded
-source allocates a buffer for each read (`crypto/internal/fips140/drbg`), so
-the seeded Commit figure counts one allocation, for the ID of the new
-snapshot, that production does not.
+Snapshot IDs and Volume block paths vary from one fixture to the next: an ID
+begins with the decimal time of its write and ends with random hex, and a
+block path ends with random hex before `.bin`. `encoding/json/v2` caches
+decoded strings in slots chosen by the first and last bytes of each string,
+so the number of decoded strings that collide in that cache varies with the
+clock and the hex. Over 100 runs of one build with random fixtures, the
+Volume Commit gate's figure ranged from 87 to 105 allocations against a
+ceiling of 105, and on the Windows runner it reached 107 and 108.
 
-| Seeded gate | Fixture allocations (seeds 1–10) | Over seeds 1–100 |
-|-------------|----------------------------------|------------------|
-| Read of three records | 65 on every fixture | 65, and 67 on 4 seeds |
-| Volume ReadAt within one of ten blocks | 25, and 27 on seeds 1, 6, and 10 | 25 to 29 |
-| Volume Commit of one block onto a small volume | 93 to 100, median 97 | 90 to 105, median 98 |
+The Read, ReadAt, and Commit gates therefore measure a fixed corpus of
+fixtures. Each fixture runs in a `testing/synctest` bubble, whose clock
+starts at midnight UTC 2000-01-01 whatever the date, and
+`testing/cryptotest.SetGlobalRandom` seeds `crypto/rand` with the fixture's
+seed, so production code generates its IDs and paths as it always does,
+from a reproducible clock and source. Every fixture must meet both
+ceilings, and each gate logs the figures of all its fixtures. The pool of
+`encoding/json/v2` decoders keeps each decoder's string cache, so a pooled
+decoder would carry strings from earlier fixtures into the next one; each
+measurement therefore runs on one processor and starts with two garbage
+collections, which empty every `sync.Pool`. With those controls, each of
+100 seeds measured the same figure in every gate on two runs in each of two
+processes. The seeded source allocates a buffer for each read
+(`crypto/internal/fips140/drbg`), so the seeded Commit figure counts one
+allocation, for the ID of the new snapshot, that production does not.
+
+A corpus holds the seeds 1 to 10, fixed before any was measured, and the
+first seed among 1 to 100 that measured the gate's highest figure, so the
+gate also holds the fixture nearest its ceiling:
+
+| Seeded gate | Seeds 1–10 | Over seeds 1–100 | Highest seed |
+|-------------|------------|------------------|--------------|
+| Read of three records | 65 on every fixture | 65, and 67 on 7 seeds | 24, at 67 |
+| Volume ReadAt within one of ten blocks | 25, and 27 on seeds 1, 6, and 10 | 25 to 29 | 76, at 29 |
+| Volume Commit of one block onto a small volume | 93 to 100, median 97 | 90 to 105, median 98 | 75, at 105 |
 
 The corpus fixes each figure, so a change moves every fixture by the
 allocations that it adds. Three allocations added inside `Volume.Commit`
-raised each of the ten fixtures by exactly three, and six allocations added
-to each Commit run lifted the corpus maximum from 100 to 106, over the
-ceiling. An increase fails the gate once it lifts one fixture over a
-ceiling; until the ceilings are lowered to the corpus figures, the Commit
-ceiling of 105 leaves five allocations of headroom over the corpus maximum
-of 100. The Write, StreamWrite, and Decode gates measure one fixture with
-random hex, because their figures did not vary and the seeded source would
-add an allocation for each ID that they generate.
+raised each fixture by exactly three. One allocation added to every
+measured operation failed the Read gate at seed 24 (68 against 67), the
+Commit gate at seed 75 (106 against 105), and each unseeded gate; ReadAt
+passed at 30, because its ceiling of 36 lies seven allocations above its
+highest fixture. The Write, StreamWrite, and Decode gates measure one
+fixture with random hex, because their figures did not vary and the seeded
+source would add an allocation for each ID that they generate.
 
 The gates count the allocations of the whole test binary, so each measurement starts after a
 garbage collection; a collection that earlier tests leave pending would
@@ -145,11 +151,11 @@ of each string's first and last 8 bytes. Of the strings that a Read decodes,
 only the snapshot ID changes in those bytes from write to write; the object
 path changes only in its middle, and `created_at` decodes as a time without
 the cache. When the ID shares a slot with a string that every Read decodes,
-the two evict each other, and each costs one more allocation per Read. The
-gate measures 61, one more than before lode#430. To read the older empty
-snapshots, that change decodes every manifest's `row_count` through a pointer,
-which costs the current snapshot one allocation. The ceiling of 63 holds the
-one collision. The
+the two evict each other, and each costs one more allocation per Read. At
+lode#430 the gate measured 61 against a ceiling of 63: to read the older
+empty snapshots, that change decodes every manifest's `row_count` through a
+pointer, which costs the current snapshot one allocation. The current
+ceiling is in the table below, and the corpus figures above. The
 ceilings below were measured
 with Go 1.27.3; the benchmark
 figures in the other sections were measured with Go 1.25.
@@ -183,7 +189,11 @@ the ceilings that each measurement calls for, one per fixture for a seeded
 gate, with the byte figure already rounded. A
 byte figure near a multiple of 64 can round to either side, so a ceiling is
 reset to the highest figure that a gate reports. For a seeded gate that is
-the highest figure of its corpus, which every run reproduces.
+the highest figure of its corpus, which every run reproduces. A change that
+moves the figures can also move the highest seed, so a reset measures seeds
+1 to 100 again, by passing the seeds 11 to 100 to `testutil.CorpusSeeds` in
+a local edit of the gate table, and keeps, for each seeded gate, the first
+seed that measures its highest figure.
 
 Under Go 1.27, `encoding/json` uses its v2 implementation; with
 `GOEXPERIMENT=nojsonv2` the Read and ReadAt figures do not vary with the

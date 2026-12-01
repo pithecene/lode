@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 	"testing/cryptotest"
+	"testing/synctest"
 )
 
 // AllocGate bounds the allocations of one hot-path operation, by count and
@@ -21,29 +22,19 @@ type AllocGate struct {
 	Allocs float64
 	Bytes  uint64
 	Setup  func(t *testing.T) func()
-	// SeededFixtures marks an operation whose allocations depend on random
-	// hex in its fixture, such as snapshot IDs and Volume block paths:
+	// Seeds lists the fixtures of an operation whose allocations depend on
+	// the snapshot IDs and Volume block paths in its fixture:
 	// encoding/json/v2 caches decoded strings in slots chosen by their first
 	// and last bytes, so how many decoded strings collide in that cache
-	// varies with the hex. RunAllocGates measures such an operation once on
-	// each fixture of fixtureSeeds, and every fixture must meet both
-	// ceilings.
-	SeededFixtures bool
+	// varies with the clock and the random hex in those strings.
+	// RunAllocGates measures the operation once per seed, with crypto/rand
+	// seeded by it and the clock fixed, and every fixture must meet both
+	// ceilings. A gate without Seeds measures one fixture with random hex.
+	Seeds []uint64
 }
 
 // gateRuns is the number of measured runs of each operation.
 const gateRuns = 100
-
-// fixtureSeeds seed crypto/rand, through testing/cryptotest, for the
-// fixtures of a gate with SeededFixtures. They are the first ten seeds,
-// fixed before any was measured, so the corpus is not chosen by its
-// figures. A seed fixes every random byte of its fixture, and the fixture
-// then measures the same figures on every run. The seeded source allocates
-// a buffer for each read (crypto/internal/fips140/drbg.Read), so an
-// operation that draws random bytes while measured, such as a commit that
-// names its snapshot, counts one allocation per draw that it does not
-// count in production.
-var fixtureSeeds = []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 
 // AllocGateCalls is the number of times RunAllocGates calls each operation:
 // once to warm it, gateRuns+1 times in testing.AllocsPerRun (which warms it
@@ -51,11 +42,29 @@ var fixtureSeeds = []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 // prepared input, such as staged blocks, prepares this many.
 const AllocGateCalls = 1 + (gateRuns + 1) + gateRuns
 
+// CorpusSeeds returns the seeds 1 to 10, fixed before any was measured,
+// followed by high, the seeds among 1 to 100 that measured a gate's highest
+// figure. The first ten represent ordinary fixtures; the high seeds hold the
+// gate at the fixture nearest its ceiling, so an increase too small to lift
+// an ordinary fixture over the ceiling still fails.
+func CorpusSeeds(high ...uint64) []uint64 {
+	return append([]uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, high...)
+}
+
 // RunAllocGates holds each gate's operation to its ceilings: once, or, for
-// a gate with SeededFixtures, once on each fixture of fixtureSeeds. Each
-// measurement runs its operation once before it is measured, so state built
-// lazily on first use, such as a known head, is not counted. The race
-// detector adds allocations of its own, so callers exclude race builds.
+// a gate with Seeds, once on each fixture. Each measurement runs its
+// operation once before it is measured, so state built lazily on first use,
+// such as a known head, is not counted. The race detector adds allocations
+// of its own, so callers exclude race builds.
+//
+// A seeded fixture runs in a testing/synctest bubble, whose clock starts at
+// midnight UTC 2000-01-01 whatever the date, with crypto/rand seeded through
+// testing/cryptotest, so production code generates its snapshot IDs and
+// block paths as it always does, from a reproducible clock and source. The
+// seeded source allocates a buffer for each read
+// (crypto/internal/fips140/drbg.Read), so an operation that draws random
+// bytes while measured, such as a commit that names its snapshot, counts one
+// allocation per draw that it does not count in production.
 //
 // Each measurement runs on one processor and starts with two garbage
 // collections, which empty every sync.Pool: encoding/json/v2 keeps its
@@ -73,50 +82,69 @@ func RunAllocGates(t *testing.T, gates []AllocGate) {
 	t.Helper()
 	for _, g := range gates {
 		t.Run(g.Name, func(t *testing.T) {
-			if !g.SeededFixtures {
-				checkSample(t, g, measureSample(t, g))
-				return
+			samples := measureGate(t, g)
+			for _, v := range violations(g, samples) {
+				t.Error(v)
 			}
-			runSeededFixtures(t, g)
 		})
 	}
 }
 
-// runSeededFixtures measures g once on each fixture of fixtureSeeds, each in
-// a subtest whose seeded randomness ends with it, and logs their
-// distribution.
-func runSeededFixtures(t *testing.T, g AllocGate) {
+// measureGate measures g's fixtures: one with random hex, or one per seed,
+// each in a subtest whose bubble and seeded randomness end with it.
+func measureGate(t *testing.T, g AllocGate) []gateSample {
 	t.Helper()
-	allocs := make([]float64, 0, len(fixtureSeeds))
-	for _, seed := range fixtureSeeds {
+	if len(g.Seeds) == 0 {
+		s := measureSample(t, g)
+		logCeilings(t, s)
+		return []gateSample{s}
+	}
+	samples := make([]gateSample, 0, len(g.Seeds))
+	for _, seed := range g.Seeds {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
-			cryptotest.SetGlobalRandom(t, seed)
-			s := measureSample(t, g)
-			allocs = append(allocs, s.allocs)
-			checkSample(t, g, s)
+			synctest.Test(t, func(t *testing.T) {
+				cryptotest.SetGlobalRandom(t, seed)
+				s := measureSample(t, g)
+				s.fixture = fmt.Sprintf("seed %d", seed)
+				logCeilings(t, s)
+				samples = append(samples, s)
+			})
 		})
 	}
-	t.Logf("fixture allocations: %s", distribution(allocs))
+	t.Logf("fixture allocations: %s", distribution(samples))
+	return samples
 }
 
-// checkSample logs the ceilings that s calls for and fails t when s exceeds
-// either of g's ceilings.
-func checkSample(t *testing.T, g AllocGate, s gateSample) {
+// violations returns one message for each ceiling that a sample exceeds.
+// Every sample must meet both ceilings.
+func violations(g AllocGate, samples []gateSample) []string {
+	var out []string
+	for _, s := range samples {
+		if s.allocs > g.Allocs {
+			out = append(out, fmt.Sprintf("%s%s: %.0f allocations per run, ceiling %.0f", g.Name, s.label(), s.allocs, g.Allocs))
+		}
+		if s.bytes > g.Bytes {
+			out = append(out, fmt.Sprintf("%s%s: %d bytes allocated per run, ceiling %d", g.Name, s.label(), s.bytes, g.Bytes))
+		}
+	}
+	return out
+}
+
+func logCeilings(t *testing.T, s gateSample) {
 	t.Helper()
 	t.Logf("measured ceilings: Allocs: %.0f, Bytes: %d", s.allocs, byteCeiling(s.bytes))
-	if s.allocs > g.Allocs {
-		t.Errorf("%s: %.0f allocations per run, ceiling %.0f", g.Name, s.allocs, g.Allocs)
-	}
-	if s.bytes > g.Bytes {
-		t.Errorf("%s: %d bytes allocated per run, ceiling %d", g.Name, s.bytes, g.Bytes)
-	}
 }
 
-// distribution describes measured figures by their minimum, median, and
-// maximum, followed by every figure in measurement order.
-func distribution(figures []float64) string {
-	if len(figures) == 0 {
+// distribution describes the allocation figures of samples by their
+// minimum, median, and maximum, followed by every figure in measurement
+// order.
+func distribution(samples []gateSample) string {
+	if len(samples) == 0 {
 		return "none"
+	}
+	figures := make([]float64, 0, len(samples))
+	for _, s := range samples {
+		figures = append(figures, s.allocs)
 	}
 	sorted := slices.Sorted(slices.Values(figures))
 	median := sorted[len(sorted)/2]
@@ -145,10 +173,20 @@ func bytesPerRun(op func()) uint64 {
 	return (after.TotalAlloc - before.TotalAlloc) / gateRuns
 }
 
-// gateSample is one measurement of a gate: allocations and bytes per run.
+// gateSample is one measurement of a gate: allocations and bytes per run,
+// on the named fixture, or on a fixture with random hex when fixture is
+// empty.
 type gateSample struct {
-	allocs float64
-	bytes  uint64
+	fixture string
+	allocs  float64
+	bytes   uint64
+}
+
+func (s gateSample) label() string {
+	if s.fixture == "" {
+		return ""
+	}
+	return " (" + s.fixture + ")"
 }
 
 // measureSample prepares g's operation, warms it, and measures it once, on

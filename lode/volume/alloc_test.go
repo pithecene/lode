@@ -23,8 +23,8 @@ const (
 // measured figure rounded up to the next 64 bytes, because map growth in the
 // in-memory store varies it by a few bytes.
 var allocGates = []testutil.AllocGate{
-	{Name: "ReadAt within one of ten blocks", Allocs: 36, Bytes: 10816, Setup: gateReadAt, SeededFixtures: true},
-	{Name: "Commit of one block onto a small volume", Allocs: 105, Bytes: 284160, Setup: gateCommit, SeededFixtures: true},
+	{Name: "ReadAt within one of ten blocks", Allocs: 36, Bytes: 10816, Setup: gateReadAt, Seeds: testutil.CorpusSeeds(76)},
+	{Name: "Commit of one block onto a small volume", Allocs: 105, Bytes: 284160, Setup: gateCommit, Seeds: testutil.CorpusSeeds(75)},
 }
 
 // TestAllocationGates holds each Volume hot path to its allocation ceiling.
