@@ -196,7 +196,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Issue:** none
 
 - [ ] No changes to the v1.0-promised Dataset API required to support the qualifying downstream integration during its required observation period
-  - **Status:** Not met. This record holds no qualifying observation period, because no observer has documented the two weeks of downstream snapshot reads above.
+  - **Status:** Not met. This record holds no qualifying observation period, because no observer has documented the two weeks of downstream snapshot reads that §3's round-trip criterion requires.
   - **Renegotiated:** The owner replaced "No Dataset API changes required to support integration" on 2026-11-30. The API had grown additively to support the integration, so the old wording could not pass. (2026-11-30, lode)
   - **Evidence:** Quarry's zstd and SHA-256 writers (quarry#424) required the dataset option `WithRecordedComponents()` (lode#419, released in v0.18.3), an addition that breaks no caller. (2026-11-21, quarry)
   - **Issue:** lode#174
