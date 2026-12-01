@@ -131,26 +131,49 @@ type Inventory struct {
 
 	mu          sync.Mutex
 	concurrency int
+	progress    *Reporter
 }
 
 // ScanWithConcurrency inspects dataset id in store using up to concurrency
 // bounded worker goroutines for object reads.
 func ScanWithConcurrency(ctx context.Context, store lode.ObjectStore, id lode.DatasetID, flat bool, concurrency int) (*Inventory, error) {
+	return ScanWithProgress(ctx, store, id, flat, concurrency, nil)
+}
+
+// ScanWithProgress is ScanWithConcurrency that also reports its phases and
+// steps to progress, which may be nil. Reporting makes no store call. A phase
+// that fails or is canceled reports no EventPhaseFinished.
+func ScanWithProgress(
+	ctx context.Context,
+	store lode.ObjectStore,
+	id lode.DatasetID,
+	flat bool,
+	concurrency int,
+	progress *Reporter,
+) (*Inventory, error) {
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
 	}
 	unpart := datasetlayout.NewGrammar(flat, false)
+	progress.BeginPhase(PhaseDiscovery)
+	progress.BeginStep(StepHeadPointer, 1)
 	headID, hasPointer, err := ReadLatest(ctx, store, unpart.LatestPointerPath(string(id)))
 	if err != nil {
 		return nil, err
 	}
+	progress.Advance(1)
+	// The store returns a listing only when it is whole, so the step reports
+	// before the call and once after it, never per page.
+	progress.BeginStep(StepListedKeys, UnknownTotal)
 	keys, err := store.List(ctx, unpart.DatasetPrefix(string(id)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to list dataset %s: %w", id, err)
 	}
+	progress.Settle(len(keys))
 	if !hasPointer && len(keys) == 0 {
 		return nil, fmt.Errorf("lode: dataset %s: %w", id, lode.ErrNotFound)
 	}
+	progress.EndPhase()
 	g := detectGrammar(flat, string(id), keys)
 	inv := &Inventory{
 		DatasetID:          id,
@@ -165,6 +188,7 @@ func ScanWithConcurrency(ctx context.Context, store lode.ObjectStore, id lode.Da
 		DataBySnap:         make(map[lode.SnapshotID][]string),
 		Tombstones:         make(map[lode.SnapshotID]Tombstone),
 		concurrency:        concurrency,
+		progress:           progress,
 	}
 	if err := inv.collect(ctx, store, keys, hasPointer); err != nil {
 		return nil, err
@@ -216,6 +240,7 @@ func ReadBytes(ctx context.Context, store lode.ObjectStore, key string) ([]byte,
 }
 
 func (inv *Inventory) collect(ctx context.Context, store lode.ObjectStore, keys []string, hasPointer bool) error {
+	inv.progress.BeginPhase(PhaseMetadata)
 	partManifests, stagedSet, err := inv.classifyKeys(ctx, store, keys)
 	if err != nil {
 		return err
@@ -228,19 +253,24 @@ func (inv *Inventory) collect(ctx context.Context, store lode.ObjectStore, keys 
 	if err := errors.Join(inv.loadPreCanonical(ctx, store, partManifests), inv.checkIndexMarker(ctx, store)); err != nil {
 		return err
 	}
+	inv.progress.EndPhase()
 	return inv.finishCollect(ctx, store, keys, hasPointer)
 }
 
 func (inv *Inventory) finishCollect(ctx context.Context, store lode.ObjectStore, keys []string, hasPointer bool) error {
+	inv.progress.BeginPhase(PhaseReconciliation)
+	inv.progress.BeginStep(StepHeadResolution, 1)
 	if err := inv.resolveHead(ctx, store, hasPointer); err != nil {
 		return err
 	}
+	inv.progress.Advance(1)
 	contradicted, err := inv.verifyTombstoneCopies(ctx, store)
 	if err != nil {
 		return err
 	}
 	inv.computeCompletenessAndOrphans(keys, contradicted)
 	inv.checkProtocolRegression()
+	inv.progress.EndPhase()
 	return nil
 }
 
@@ -284,21 +314,35 @@ func (inv *Inventory) classifyKeys(
 			tasks = append(tasks, t)
 		}
 	}
+	inv.progress.BeginStep(StepMetadataObjects, len(tasks))
 	err := RunParallel(ctx, inv.concurrency, tasks, func(wCtx context.Context, _ int, t scanTask) error {
-		switch t.kind {
-		case taskTombstone:
-			return inv.loadTombstone(wCtx, store, t.key, t.id)
-		case taskCanonical:
-			return inv.loadCanonicalManifest(wCtx, store, t.key, t.id)
-		default:
-			return inv.loadReference(wCtx, store, t.key, t.id, t.part)
-		}
+		return inv.counted(inv.runScanTask(wCtx, store, t))
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	inv.sortIssues()
 	return partManifests, stagedSet, nil
+}
+
+func (inv *Inventory) runScanTask(ctx context.Context, store lode.ObjectStore, t scanTask) error {
+	switch t.kind {
+	case taskTombstone:
+		return inv.loadTombstone(ctx, store, t.key, t.id)
+	case taskCanonical:
+		return inv.loadCanonicalManifest(ctx, store, t.key, t.id)
+	default:
+		return inv.loadReference(ctx, store, t.key, t.id, t.part)
+	}
+}
+
+// counted advances the current progress step by one unit of work that ended
+// without error, and passes err through.
+func (inv *Inventory) counted(err error) error {
+	if err == nil {
+		inv.progress.Advance(1)
+	}
+	return err
 }
 
 func parseTombstoneKey(k, tombPref string) (lode.SnapshotID, bool) {
@@ -423,25 +467,9 @@ func (inv *Inventory) loadPreCanonical(ctx context.Context, store lode.ObjectSto
 	for _, id := range ids {
 		slices.Sort(partManifests[id])
 	}
+	inv.progress.BeginStep(StepPreCanonicalManifests, len(ids))
 	err := RunParallel(ctx, inv.concurrency, ids, func(wCtx context.Context, _ int, id lode.SnapshotID) error {
-		src := partManifests[id][0]
-		raw, rErr := ReadBytes(wCtx, store, src)
-		if errors.Is(rErr, lode.ErrNotFound) {
-			return nil
-		}
-		if rErr != nil {
-			return rErr
-		}
-		m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
-		inv.mu.Lock()
-		defer inv.mu.Unlock()
-		if vErr != nil {
-			inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: src, SnapshotID: id, Detail: vErr.Error()})
-			return nil
-		}
-		inv.PreCanonical = append(inv.PreCanonical, PreCanonical{ID: id, Source: src, RawBytes: raw, Manifest: m})
-		inv.Live[id] = m
-		return nil
+		return inv.counted(inv.loadPreCanonicalManifest(wCtx, store, id, partManifests[id][0]))
 	})
 	if err != nil {
 		return err
@@ -453,10 +481,35 @@ func (inv *Inventory) loadPreCanonical(ctx context.Context, store lode.ObjectSto
 	return nil
 }
 
+func (inv *Inventory) loadPreCanonicalManifest(ctx context.Context, store lode.ObjectStore, id lode.SnapshotID, src string) error {
+	raw, rErr := ReadBytes(ctx, store, src)
+	if errors.Is(rErr, lode.ErrNotFound) {
+		return nil
+	}
+	if rErr != nil {
+		return rErr
+	}
+	m, vErr := DecodeManifestBytes(raw, inv.DatasetID, id)
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	if vErr != nil {
+		inv.Issues = append(inv.Issues, Issue{Kind: "invalid-manifest", Path: src, SnapshotID: id, Detail: vErr.Error()})
+		return nil
+	}
+	inv.PreCanonical = append(inv.PreCanonical, PreCanonical{ID: id, Source: src, RawBytes: raw, Manifest: m})
+	inv.Live[id] = m
+	return nil
+}
+
 func (inv *Inventory) checkIndexMarker(ctx context.Context, store lode.ObjectStore) error {
 	if !inv.Partitioned {
 		return nil
 	}
+	inv.progress.BeginStep(StepIndexMarker, 1)
+	return inv.counted(inv.readIndexMarker(ctx, store))
+}
+
+func (inv *Inventory) readIndexMarker(ctx context.Context, store lode.ObjectStore) error {
 	markerKey := inv.Grammar.IndexCompletePath(string(inv.DatasetID))
 	raw, err := ReadBytes(ctx, store, markerKey)
 	if errors.Is(err, lode.ErrNotFound) {
@@ -584,26 +637,29 @@ func ProbeStaged(ctx context.Context, store lode.ObjectStore, ds lode.DatasetID,
 
 func (inv *Inventory) verifyTombstoneCopies(ctx context.Context, store lode.ObjectStore) (map[lode.SnapshotID]struct{}, error) {
 	contradicted := make(map[lode.SnapshotID]struct{})
-	ds := string(inv.DatasetID)
+	inv.progress.BeginStep(StepTombstoneCopies, len(inv.Tombstones))
 	for id, t := range inv.Tombstones {
-		tombPath := inv.Grammar.TombstonePath(ds, string(id))
-		if m, ok := inv.Canonical[id]; ok && !TombstoneDescribes(t, m) {
-			inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: "tombstone does not match canonical manifest"})
-			contradicted[id] = struct{}{}
-			continue
-		}
-		if !inv.Partitioned {
-			continue
-		}
-		bad, err := inv.checkLegacyTombstoneCopies(ctx, store, id, t, tombPath)
-		if err != nil {
-			return nil, err
+		bad, err := inv.tombstoneContradicted(ctx, store, id, t)
+		if cErr := inv.counted(err); cErr != nil {
+			return nil, cErr
 		}
 		if bad {
 			contradicted[id] = struct{}{}
 		}
 	}
 	return contradicted, nil
+}
+
+func (inv *Inventory) tombstoneContradicted(ctx context.Context, store lode.ObjectStore, id lode.SnapshotID, t Tombstone) (bool, error) {
+	tombPath := inv.Grammar.TombstonePath(string(inv.DatasetID), string(id))
+	if m, ok := inv.Canonical[id]; ok && !TombstoneDescribes(t, m) {
+		inv.Issues = append(inv.Issues, Issue{Kind: "contradicted-tombstone", Path: tombPath, SnapshotID: id, Detail: "tombstone does not match canonical manifest"})
+		return true, nil
+	}
+	if !inv.Partitioned {
+		return false, nil
+	}
+	return inv.checkLegacyTombstoneCopies(ctx, store, id, t, tombPath)
 }
 
 func (inv *Inventory) checkLegacyTombstoneCopies(
