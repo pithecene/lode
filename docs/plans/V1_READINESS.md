@@ -16,16 +16,16 @@ before Lode receives the v1.0 tag.
 
 ---
 
-## Current Assessment (2026-11-30)
+## Current Assessment (2026-12-01)
 
-- **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
+- **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Lode v0.20.0 releases on 2026-12-01. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
 - **Consumer evidence (private-A, 2026-11):** The migration completed, its structural verification reported zero issues and zero missing partition references, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
 - **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.3.0` reads `1.0.0`, `1.1.0`, and `1.2.0` datasets with standard internal names.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
 - **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8).
 - **Renegotiated (2026-11-30):** The owner replaced §1's option-surface criterion, which counted from v0.9.1, with a four-week window, and §3's "no Dataset API changes" with a criterion bounded by the qualifying integration's observation period. Neither criterion passes on that change.
-- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2).
+- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2). v0.20.0 adds options only to the experimental `lode/inspect` and `lode/maintain` (D13) and leaves the manifest format unchanged, so it restarts no window.
 - **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
 
