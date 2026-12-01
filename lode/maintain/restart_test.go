@@ -14,6 +14,7 @@ import (
 
 	"github.com/pithecene/lode/internal/datasetlayout"
 	"github.com/pithecene/lode/internal/partref"
+	"github.com/pithecene/lode/internal/testutil"
 	"github.com/pithecene/lode/lode"
 	"github.com/pithecene/lode/lode/inspect"
 	"github.com/pithecene/lode/lode/maintain"
@@ -382,10 +383,13 @@ func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 				if err != nil {
 					t.Fatalf("restart after %s = %v", b.name, err)
 				}
-				activation := assertRestartedState(t, crashing.crash, fx.layout, before)
+				// The row's own checks run on the first restart's result, before
+				// assertRestartedState migrates once more to check idempotence.
 				if b.rerun != nil {
 					b.rerun(t, crashing.crash, crash, rep)
-				} else if rep.ActivationSnapshotID != activation || rep.HeadID != activation {
+				}
+				activation := assertRestartedState(t, crashing.crash, fx.layout, before)
+				if b.rerun == nil && (rep.ActivationSnapshotID != activation || rep.HeadID != activation) {
 					t.Fatalf("restart report = %+v, want the committed activation %s", rep, activation)
 				}
 			})
@@ -440,13 +444,11 @@ func assertRestartedState(t *testing.T, store lode.Store, layout lode.Layout, be
 // Pointer).
 func assertCompletedFromStaged(t *testing.T, store lode.Store, crash datasetState, id lode.SnapshotID) {
 	t.Helper()
-	var stagedKey, stagedBody string
-	for key, body := range crash.staged {
-		if strings.Contains(key, string(id)) {
-			stagedKey, stagedBody = key, body
-		}
-	}
-	if stagedKey == "" {
+	// The first swap of this fixture meets no conflict, so the activation's
+	// only staged attempt is attempt 0 at the per-attempt path.
+	stagedKey := budgetGrammar.StagedAttemptPath(budgetDataset, string(id), 0)
+	stagedBody, ok := crash.staged[stagedKey]
+	if !ok {
 		t.Fatalf("crash state holds no staged attempt of the pending activation %s", id)
 	}
 	if got := string(readRaw(t, store, budgetGrammar.ManifestPath(budgetDataset, string(id)))); got != stagedBody {
@@ -470,20 +472,6 @@ func assertMarkerThrough(t *testing.T, store lode.Store, activation lode.Snapsho
 	}
 }
 
-// putRecorder records the key of every Put it forwards.
-type putRecorder struct {
-	lode.Store
-	mu   sync.Mutex
-	keys []string
-}
-
-func (s *putRecorder) Put(ctx context.Context, key string, r io.Reader) error {
-	s.mu.Lock()
-	s.keys = append(s.keys, key)
-	s.mu.Unlock()
-	return s.Store.Put(ctx, key, r)
-}
-
 // A snapshot that expires between an interrupted migration and its restart
 // stays expired: the restart writes no manifest or reference of it, its
 // tombstone stays byte for byte, and the restart still completes the index
@@ -491,7 +479,8 @@ func (s *putRecorder) Put(ctx context.Context, key string, r io.Reader) error {
 func TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption(t *testing.T) {
 	t.Parallel()
 	fx := buildRestartFixture(t)
-	crashing := &crashStore{Store: fx.store, fault: boundaryFault{op: "Put", match: isReference, nth: 1}, crash: lode.NewMemory()}
+	crashCopy := lode.NewMemory()
+	crashing := &crashStore{Store: fx.store, fault: boundaryFault{op: "Put", match: isReference, nth: 1}, crash: crashCopy}
 	if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](crashing), budgetDataset, maintain.WithMaxConcurrency(1)); !errors.Is(err, errInterrupted) || crashing.copyErr != nil {
 		t.Fatalf("interrupted migration = %v (copy error %v)", err, crashing.copyErr)
 	}
@@ -507,12 +496,12 @@ func TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption(t *testin
 	tombKey := budgetGrammar.TombstonePath(budgetDataset, string(expired))
 	tomb := readRaw(t, crashing.crash, tombKey)
 
-	recorder := &putRecorder{Store: crashing.crash}
+	recorder := testutil.NewFaultStore(crashCopy)
 	rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](recorder), budgetDataset)
 	if err != nil {
 		t.Fatalf("restart after the expiry = %v", err)
 	}
-	for _, key := range recorder.keys {
+	for _, key := range recorder.PutCalls() {
 		if isArtifactOf(key, expired) {
 			t.Fatalf("restart wrote %s of the expired snapshot", key)
 		}
