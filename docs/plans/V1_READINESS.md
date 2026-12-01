@@ -90,10 +90,10 @@ promoted 5,808 manifests and backfilled 144,158 partition references in
 zero structural issues, zero missing references, and 48,101 orphan objects,
 in 3,391 s. A five-event run that took 1,027 s to retrieve before the
 migration took about 1 s after it. An unscoped metrics query timed out at
-300 s, and a prune dry run was stopped after one hour without finishing.
-Both of those results are censored, so they show neither a speedup nor its
-absence. These figures are the consumer's observations, and no one has
-reproduced them.
+300 s, and the consumer stopped a prune dry run after one hour, before it
+finished. Each of those two results gives only a lower bound, a censored
+observation, and shows neither a speedup nor its absence. These figures are
+the consumer's observations, and no one has reproduced them.
 
 | Criterion | Validated | Date | Notes |
 |-----------|:---------:|------|-------|
@@ -187,7 +187,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
 - [ ] At least one consumer reading Dataset snapshots back (round-trip) for 2+ weeks
   - **Status:** Not met. Production reads data objects by path, which skips snapshots, and Quarry's Lode reads have no evidence of 2+ weeks of production use.
   - **Evidence:** `private-A` reads its data back through Lode's on-disk path grammar, not Lode's read API (audit F8). (2026-10-20, private-A) Quarry v0.20.2 reads Dataset records through `Manifests` and `OpenDecompressed`, and no observer has documented two weeks of Quarry reading Dataset snapshots in production. (2026-11-25, quarry)
-  - **Evidence:** After the migration to format `1.3.0`, one five-event run was retrieved in about 1 s, against 1,027 s before. One retrieval is a smoke read, not the two weeks of downstream snapshot reads that this criterion requires. (2026-11-30, private-A)
+  - **Evidence:** After the migration to format `1.3.0`, private-A retrieved one five-event run in about 1 s, against 1,027 s before. One retrieval is a smoke read, not the two weeks of downstream snapshot reads that this criterion requires. (2026-11-30, private-A)
   - **Issue:** none
 
 - [x] At least 100 Dataset snapshots committed and read with no corruption
@@ -196,7 +196,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Issue:** none
 
 - [ ] No changes to the v1.0-promised Dataset API required to support the qualifying downstream integration during its required observation period
-  - **Status:** Not met. No qualifying observation period is recorded, because the two weeks of downstream snapshot reads above have not been observed.
+  - **Status:** Not met. This record holds no qualifying observation period, because no observer has documented the two weeks of downstream snapshot reads above.
   - **Renegotiated:** The owner replaced "No Dataset API changes required to support integration" on 2026-11-30. The API had grown additively to support the integration, so the old wording could not pass. (2026-11-30, lode)
   - **Evidence:** Quarry's zstd and SHA-256 writers (quarry#424) required the dataset option `WithRecordedComponents()` (lode#419, released in v0.18.3), an addition that breaks no caller. (2026-11-21, quarry)
   - **Issue:** lode#174
