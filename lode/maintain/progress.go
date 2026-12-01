@@ -1,9 +1,11 @@
 package maintain
 
 import (
+	"errors"
 	"time"
 
 	"github.com/pithecene/lode/internal/datasetscan"
+	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/validate"
 )
 
@@ -37,8 +39,8 @@ const (
 type Step string
 
 // Steps of MigrateIndexFirst. The scan's steps count what the scan reads;
-// the others count objects written, or in a dry run objects that would be
-// written, against a planned total.
+// StepSettledSnapshots counts snapshots; the writing steps count objects
+// this call created, or in a dry run would create, against a planned total.
 const (
 	StepHeadPointer           Step = Step(datasetscan.StepHeadPointer)
 	StepListedKeys            Step = Step(datasetscan.StepListedKeys)
@@ -97,15 +99,19 @@ const UnknownTotal = datasetscan.UnknownTotal
 type ProgressEvent struct {
 	Kind  EventKind
 	Phase Phase
-	// Step and Done are set on EventProgress. Total is the step's planned
-	// total, or UnknownTotal. Done counts objects written; a batch that a
-	// concurrent expiry or removal makes moot writes nothing, so Done can end
-	// below Total.
+	// Step and Done are set on EventProgress. Done counts the unit that Step
+	// names: keys listed and objects read for the scan's steps, snapshots for
+	// StepSettledSnapshots, and objects this call created for the writing
+	// steps. An object already present with the same bytes, or a batch that a
+	// concurrent expiry or removal makes moot, creates nothing, so a writing
+	// step can end below its Total. Total is the step's planned total, or
+	// UnknownTotal.
 	Step  Step
 	Done  int
 	Total int
-	// DryRun is WithDryRun: Done then counts objects that would be written,
-	// and the call wrote nothing.
+	// DryRun is WithDryRun: the writing steps then count the objects a live
+	// run would create, including the activation commit and marker write, and
+	// the call writes nothing.
 	DryRun bool
 	// Elapsed is the time since MigrateIndexFirst began reading storage.
 	Elapsed time.Duration
@@ -155,7 +161,18 @@ func publicEvent(e datasetscan.Event, dryRun bool) ProgressEvent {
 		Elapsed: e.Elapsed,
 	}
 	if e.Kind == datasetscan.EventFinished {
-		out.Status, out.Err = Status(datasetscan.Outcome(e.Err)), e.Err
+		out.Status, out.Err = migrationStatus(e.Err), e.Err
 	}
 	return out
+}
+
+// migrationStatus is the outcome of a migration's error. An activation commit
+// of uncertain outcome is a failure even when a cancellation caused it: the
+// snapshot may or may not have committed, so neither "completed" nor a plain
+// "canceled" describes it.
+func migrationStatus(err error) Status {
+	if errors.Is(err, history.ErrManifestUncertain) {
+		return StatusFailed
+	}
+	return Status(datasetscan.Outcome(err))
 }

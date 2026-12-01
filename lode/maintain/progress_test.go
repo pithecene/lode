@@ -8,8 +8,11 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/testutil"
 	"github.com/pithecene/lode/lode"
 	"github.com/pithecene/lode/lode/inspect"
@@ -88,12 +91,24 @@ func lastCounts(t *testing.T, events []maintain.ProgressEvent) map[maintain.Step
 	return last
 }
 
-// withoutActivationIDs clears the fields that differ between two equivalent
-// migrations: the activation snapshot ID that each run generates.
-func withoutActivationIDs(rep *maintain.MigrationReport) maintain.MigrationReport {
+// withoutActivationIDs clears, for a live run, the activation snapshot ID that
+// each run generates, and the head that names it. A dry run generates none,
+// so its report compares whole.
+func withoutActivationIDs(rep *maintain.MigrationReport, dryRun bool) maintain.MigrationReport {
 	out := *rep
-	out.ActivationSnapshotID, out.HeadID = "", ""
+	if !dryRun {
+		out.ActivationSnapshotID, out.HeadID = "", ""
+	}
 	return out
+}
+
+// assertReportIDs checks the IDs that withoutActivationIDs clears: a live run
+// reports an activation that is its new head, and a dry run reports none.
+func assertReportIDs(t *testing.T, rep *maintain.MigrationReport, dryRun bool) {
+	t.Helper()
+	if dryRun != (rep.ActivationSnapshotID == "") || (!dryRun && rep.HeadID != rep.ActivationSnapshotID) {
+		t.Fatalf("report IDs: activation %q, head %q, dry run %t", rep.ActivationSnapshotID, rep.HeadID, dryRun)
+	}
 }
 
 // With and without an observer, a migration of the same dataset makes the
@@ -106,7 +121,7 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 		dryRun bool
 		phases []maintain.Phase
 	}{
-		{"dry run", true, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences}},
+		{"dry run", true, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences, maintain.PhaseActivation, maintain.PhaseIndexMarker}},
 		{"live", false, []maintain.Phase{maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests, maintain.PhaseBackfillReferences, maintain.PhaseActivation, maintain.PhaseIndexMarker}},
 	}
 	for _, tc := range cases {
@@ -120,7 +135,9 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 			plain, plainCalls := migrateMetered(t, plainStore, opts...)
 			var log progressLog
 			observed, observedCalls := migrateMetered(t, observedStore, append(opts, maintain.WithProgress(log.record))...)
-			if !reflect.DeepEqual(withoutActivationIDs(plain), withoutActivationIDs(observed)) {
+			assertReportIDs(t, plain, tc.dryRun)
+			assertReportIDs(t, observed, tc.dryRun)
+			if !reflect.DeepEqual(withoutActivationIDs(plain, tc.dryRun), withoutActivationIDs(observed, tc.dryRun)) {
 				t.Fatalf("report with progress differs:\nwithout %+v\nwith    %+v", plain, observed)
 			}
 			if !maps.Equal(plainCalls, observedCalls) {
@@ -136,7 +153,7 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 			if got := boundaries(events); !slices.Equal(got, append(want, "finished completed")) {
 				t.Fatalf("phase boundaries %v, want %v", got, append(want, "finished completed"))
 			}
-			assertCountsMatchReport(t, lastCounts(t, events), observed, tc.dryRun)
+			assertCountsMatchReport(t, lastCounts(t, events), observed)
 			for _, e := range events {
 				if e.DryRun != tc.dryRun {
 					t.Fatalf("event %+v reports DryRun %t, want %t", e, e.DryRun, tc.dryRun)
@@ -146,16 +163,15 @@ func TestMigrateIndexFirst_ProgressLeavesTheMigrationUnchanged(t *testing.T) {
 	}
 }
 
-func assertCountsMatchReport(t *testing.T, last map[maintain.Step]maintain.ProgressEvent, rep *maintain.MigrationReport, dryRun bool) {
+func assertCountsMatchReport(t *testing.T, last map[maintain.Step]maintain.ProgressEvent, rep *maintain.MigrationReport) {
 	t.Helper()
 	want := map[maintain.Step]int{
 		maintain.StepSettledSnapshots:     len(rep.SettledSnapshots),
 		maintain.StepPromotedManifests:    rep.PromotedManifests,
 		maintain.StepBackfilledReferences: rep.BackfilledReferences,
 	}
-	if !dryRun {
-		want[maintain.StepActivationCommit], want[maintain.StepIndexMarkerWrite] = 1, 1
-	}
+	// A dry run reports the activation and marker a live run would write.
+	want[maintain.StepActivationCommit], want[maintain.StepIndexMarkerWrite] = 1, 1
 	for step, n := range want {
 		got, ok := last[step]
 		if !ok || got.Done != n || got.Total != n || n == 0 {
@@ -241,6 +257,11 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 		before []maintain.Phase
 	}{
 		{
+			name:   "settlement",
+			inject: func(f *testutil.FaultStore) { f.SetDeleteError(broken) },
+			failed: maintain.PhaseSettleExpiries,
+		},
+		{
 			name:   "promotion",
 			inject: func(f *testutil.FaultStore) { f.SetPutError(broken, "/segments/") },
 			failed: maintain.PhasePromoteManifests,
@@ -279,43 +300,135 @@ func TestMigrateIndexFirst_ProgressOfAFailureInEachWritingPhase(t *testing.T) {
 			if got := boundaries(log.all()); !slices.Equal(got, want) {
 				t.Fatalf("phase boundaries %v, want %v", got, want)
 			}
+			assertLastEventCarries(t, log.all(), maintain.StatusFailed, broken)
 		})
 	}
 }
 
-// A cancellation during backfill ends the call canceled, with the confirmed
-// writes counted and neither the backfill nor the call reported complete.
+// A cancellation at the start of backfill ends the call canceled, in a live
+// run and in a dry run whose planning makes no store call: the backfill and
+// the call never report completion, and the count holds only confirmed work.
 func TestMigrateIndexFirst_ProgressOfACancellation(t *testing.T) {
 	t.Parallel()
-	fx := buildProgressFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var log progressLog
-	observe := func(e maintain.ProgressEvent) {
-		log.record(e)
-		if e.Kind == maintain.EventPhaseStarted && e.Phase == maintain.PhaseBackfillReferences {
-			cancel()
-		}
+	cases := []struct {
+		name   string
+		dryRun bool
+	}{
+		{"live", false},
+		{"dry run", true},
 	}
-	rep, err := maintain.MigrateIndexFirst(ctx, lode.Use[lode.Store](fx.store), budgetDataset, maintain.WithMaxConcurrency(2), maintain.WithProgress(observe))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("MigrateIndexFirst after cancel = %v, want context.Canceled", err)
-	}
-	events := log.all()
-	want := append(append(completed(scanPhases...), completed(maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests)...),
-		"start "+string(maintain.PhaseBackfillReferences), "finished canceled")
-	if got := boundaries(events); !slices.Equal(got, want) {
-		t.Fatalf("phase boundaries %v, want %v", got, want)
-	}
-	if got := lastCounts(t, events)[maintain.StepBackfilledReferences]; got.Done != rep.BackfilledReferences {
-		t.Fatalf("backfill count %d, report %d: progress must count confirmed writes only", got.Done, rep.BackfilledReferences)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildProgressFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var log progressLog
+			observe := func(e maintain.ProgressEvent) {
+				log.record(e)
+				if e.Kind == maintain.EventPhaseStarted && e.Phase == maintain.PhaseBackfillReferences {
+					cancel()
+				}
+			}
+			opts := []maintain.Option{maintain.WithMaxConcurrency(2), maintain.WithProgress(observe)}
+			if tc.dryRun {
+				opts = append(opts, maintain.WithDryRun())
+			}
+			rep, err := maintain.MigrateIndexFirst(ctx, lode.Use[lode.Store](fx.store), budgetDataset, opts...)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("MigrateIndexFirst after cancel = %v, want context.Canceled", err)
+			}
+			events := log.all()
+			want := append(append(completed(scanPhases...), completed(maintain.PhaseSettleExpiries, maintain.PhasePromoteManifests)...),
+				"start "+string(maintain.PhaseBackfillReferences), "finished canceled")
+			if got := boundaries(events); !slices.Equal(got, want) {
+				t.Fatalf("phase boundaries %v, want %v", got, want)
+			}
+			assertLastEventCarries(t, events, maintain.StatusCanceled, context.Canceled)
+			if got := lastCounts(t, events)[maintain.StepBackfilledReferences]; got.Done != rep.BackfilledReferences {
+				t.Fatalf("backfill count %d, report %d: progress must count confirmed work only", got.Done, rep.BackfilledReferences)
+			}
+		})
 	}
 }
 
-func TestWithProgress_RejectsNilAndRecoverHead(t *testing.T) {
+// Completing a pending staged head makes the migration scan again: the scan's
+// phases appear twice, counts restart at zero, and one finish ends the call.
+func TestMigrateIndexFirst_ProgressReportsTheRescanAfterAStagedHead(t *testing.T) {
 	t.Parallel()
-	fx := buildBudgetFixture(t, budgetSpec{Snapshots: 2, Partitions: 1})
-	factory := lode.Use[lode.Store](fx.store)
+	store := lode.NewMemory()
+	faulty := testutil.NewFaultStore(store)
+	faulty.SetPutError(errors.New("manifest lost"), "/manifest.json")
+	ds, err := lode.Open(lode.Use(faulty)).Records(t.Context(), "events", lode.JSONL[lode.D]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ds.Write(t.Context(), lode.R(lode.D{"a": 1}), nil); err == nil {
+		t.Fatal("expected the write to leave a pending staged head")
+	}
+	var log progressLog
+	if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), "events", maintain.WithProgress(log.record)); err != nil {
+		t.Fatalf("MigrateIndexFirst = %v", err)
+	}
+	events := log.all()
+	want := append(append(completed(scanPhases...), completed(scanPhases...)...), completed(maintain.PhaseSettleExpiries)...)
+	if got := boundaries(events); !slices.Equal(got, append(want, "finished completed")) {
+		t.Fatalf("phase boundaries %v, want %v", got, append(want, "finished completed"))
+	}
+	var discoveryStarts []int
+	for i, e := range events {
+		if e.Kind == maintain.EventPhaseStarted && e.Phase == maintain.PhaseDiscovery {
+			discoveryStarts = append(discoveryStarts, i)
+		}
+	}
+	if len(discoveryStarts) != 2 || events[discoveryStarts[1]+1].Done != 0 {
+		t.Fatalf("second scan at %v did not restart its counts: %+v", discoveryStarts, events)
+	}
+}
+
+// Concurrent batches never run the callback twice at once. The guard sits in
+// the callback itself, outside any lock of its own, so an overlap fails.
+func TestMigrateIndexFirst_ProgressCallbacksNeverOverlap(t *testing.T) {
+	t.Parallel()
+	fx := buildProgressFixture(t)
+	var inFlight, overlaps, calls atomic.Int64
+	observe := func(maintain.ProgressEvent) {
+		if inFlight.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		calls.Add(1)
+		time.Sleep(50 * time.Microsecond) // widen the window an overlap needs
+		inFlight.Add(-1)
+	}
+	if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](fx.store), budgetDataset, maintain.WithMaxConcurrency(16), maintain.WithProgress(observe)); err != nil {
+		t.Fatal(err)
+	}
+	if overlaps.Load() != 0 {
+		t.Fatalf("%d callbacks overlapped another of %d", overlaps.Load(), calls.Load())
+	}
+}
+
+// An activation whose compare-and-swap applied but reported a cancellation
+// has an uncertain outcome; the finish says failed, never canceled or
+// completed.
+func TestMigrateIndexFirst_UncertainActivationReportsFailed(t *testing.T) {
+	t.Parallel()
+	fx := buildProgressFixture(t)
+	store := &appliedErrorCASStore{Store: fx.store, appliedErr: context.Canceled}
+	var log progressLog
+	_, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](store), budgetDataset, maintain.WithProgress(log.record))
+	if !errors.Is(err, history.ErrManifestUncertain) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("MigrateIndexFirst = %v, want an uncertain activation caused by a cancellation", err)
+	}
+	assertLastEventCarries(t, log.all(), maintain.StatusFailed, history.ErrManifestUncertain)
+}
+
+func TestWithProgress_RejectsNilAndRecoverHeadBeforeOpeningTheStore(t *testing.T) {
+	t.Parallel()
+	opened := false
+	factory := lode.Factory[lode.Store](func() (lode.Store, error) {
+		opened = true
+		return lode.NewMemory(), nil
+	})
 	if _, err := maintain.MigrateIndexFirst(t.Context(), factory, budgetDataset, maintain.WithProgress(nil)); !errors.Is(err, lode.ErrInvalidArgument) {
 		t.Fatalf("MigrateIndexFirst(WithProgress(nil)) = %v, want ErrInvalidArgument", err)
 	}
@@ -323,8 +436,8 @@ func TestWithProgress_RejectsNilAndRecoverHead(t *testing.T) {
 	if _, err := maintain.RecoverHead(t.Context(), factory, budgetDataset, maintain.WithProgress(log.record)); !errors.Is(err, lode.ErrInvalidArgument) {
 		t.Fatalf("RecoverHead(WithProgress) = %v, want ErrInvalidArgument", err)
 	}
-	if len(log.all()) != 0 {
-		t.Fatal("a refused option reported progress")
+	if opened || len(log.all()) != 0 {
+		t.Fatalf("a refused option opened the store (%t) or reported progress (%d events)", opened, len(log.all()))
 	}
 }
 
@@ -346,4 +459,17 @@ func buildProgressFixture(t *testing.T) budgetFixture {
 	}
 	mustPut(t, fx.store, tomb.Objects[0].Path, "{}\n")
 	return fx
+}
+
+// assertLastEventCarries checks that the unfiltered last event is the call's
+// finish, with the status and the error the call returned.
+func assertLastEventCarries(t *testing.T, events []maintain.ProgressEvent, status maintain.Status, err error) {
+	t.Helper()
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+	end := events[len(events)-1]
+	if end.Kind != maintain.EventFinished || end.Status != status || !errors.Is(end.Err, err) {
+		t.Fatalf("last event = %+v, want a %s finish carrying %v", end, status, err)
+	}
 }

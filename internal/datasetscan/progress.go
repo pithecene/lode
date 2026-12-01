@@ -201,3 +201,17 @@ func Outcome(err error) string {
 		return "failed"
 	}
 }
+
+// Flush reports the current step's count if it has advanced since the last
+// report, so a step that ends early or below its total still shows its
+// confirmed work.
+func (r *Reporter) Flush() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done != r.reported {
+		r.emitProgress()
+	}
+}

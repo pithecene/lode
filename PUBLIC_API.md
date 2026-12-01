@@ -367,9 +367,12 @@ rejects the option with `ErrInvalidArgument`.
   `maintain.StepTombstonesChecked`, then `maintain.StepSettledSnapshots`,
   `maintain.StepPromotedManifests`, `maintain.StepBackfilledReferences`,
   `maintain.StepActivationCommit`, and `maintain.StepIndexMarkerWrite`.
-  Writing steps count confirmed writes against a planned total, so a batch
-  that a concurrent expiry or removal makes moot leaves the count below the
-  total. In a dry run they count writes that would happen.
+  `maintain.StepSettledSnapshots` counts snapshots. The writing steps count
+  objects this call created against a planned total: an object already
+  present with the same bytes, or a batch that a concurrent expiry or removal
+  makes moot, creates nothing and leaves the count below the total. In a dry
+  run they count the objects a live run would create, including the
+  activation commit and the marker write.
   `maintain.UnknownTotal` marks a total not yet known.
 - `maintain.Status` on `EventFinished`: `maintain.StatusCompleted` only when
   `MigrateIndexFirst` returns no error, otherwise `maintain.StatusFailed`
