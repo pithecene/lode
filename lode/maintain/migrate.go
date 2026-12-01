@@ -329,9 +329,9 @@ func applyFencedBatches[T any](
 		written.Add(int64(n))
 		// Only objects this call created count: an object already present with
 		// the same bytes counts in the report but was not written now. A failed
-		// batch reports none to the report but still counts the creations it
-		// left in place; a batch whose writes a removal or a moot liveness
-		// check cleaned up created nothing.
+		// batch reports none to the report but still counts its creations,
+		// unless a removal or a moot liveness check started cleaning them up;
+		// such a batch counts none, even if its cleanup failed.
 		cfg.reporter.Advance(created)
 		return bErr
 	})
