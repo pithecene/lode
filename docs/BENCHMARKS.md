@@ -371,13 +371,15 @@ state before the activation commits reports a complete index.
 The committed-but-unmarked state separates two meanings of completeness.
 `inspect.VerifyDataset` reports `IndexComplete`, because the committed head
 records `partition_index: "complete"`. A Hive reader's `IndexComplete`
-reports false until the marker exists, so a caller that chooses
-`RequireComplete` on it waits for the marker repair.
+reports false until the marker exists. In that state a partition-filtered
+`Manifests` call with `RequireComplete` yields `ErrIndexIncomplete` and
+stops, so a caller defers that listing or retries it after the marker
+repair.
 
 `TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption` expires
 a snapshot that the interrupted call had not yet repaired. The restart
-writes no manifest or reference for it, and the dataset ends healthy and
-complete.
+writes no manifest or reference for it, keeps its tombstone byte for byte,
+and leaves the dataset healthy and complete to inspection and readers.
 
 `TestMigrateIndexFirst_RestartCost` meters the restart after each boundary
 against an uninterrupted migration of the same fixture. Both run on the

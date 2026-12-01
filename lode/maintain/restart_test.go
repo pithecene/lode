@@ -241,7 +241,7 @@ type restartBoundary struct {
 	firstSucceeds bool
 	activated     bool
 	crashed       func(t *testing.T, before, crash datasetState, readerComplete bool)
-	rerun         func(t *testing.T, crash datasetState, rep *maintain.MigrationReport)
+	rerun         func(t *testing.T, store lode.Store, crash datasetState, rep *maintain.MigrationReport)
 }
 
 // publicationBoundaries are the interruptions of a migration, in the order it
@@ -297,10 +297,11 @@ var publicationBoundaries = []restartBoundary{
 				t.Fatal("the marker exists before its activation was published")
 			}
 		},
-		rerun: func(t *testing.T, crash datasetState, rep *maintain.MigrationReport) {
+		rerun: func(t *testing.T, store lode.Store, crash datasetState, rep *maintain.MigrationReport) {
 			if rep.HeadID != crash.report.HeadID {
 				t.Fatalf("restart head %s, want the pending activation %s completed under its own ID", rep.HeadID, crash.report.HeadID)
 			}
+			assertCompletedFromStaged(t, store, crash, crash.report.HeadID)
 		},
 	},
 	{
@@ -313,7 +314,7 @@ var publicationBoundaries = []restartBoundary{
 					crash.report.IndexMarkerPresent, readerComplete, crash.report.IndexComplete)
 			}
 		},
-		rerun: func(t *testing.T, crash datasetState, rep *maintain.MigrationReport) {
+		rerun: func(t *testing.T, _ lode.Store, crash datasetState, rep *maintain.MigrationReport) {
 			if rep.AlreadyMigrated || rep.ActivationSnapshotID != "" || rep.HeadID != crash.report.HeadID {
 				t.Fatalf("marker-only retry = %+v, want no new activation and the committed head %s", rep, crash.report.HeadID)
 			}
@@ -328,7 +329,7 @@ var publicationBoundaries = []restartBoundary{
 				t.Fatal("the applied marker is missing from the crash state")
 			}
 		},
-		rerun: func(t *testing.T, _ datasetState, rep *maintain.MigrationReport) {
+		rerun: func(t *testing.T, _ lode.Store, _ datasetState, rep *maintain.MigrationReport) {
 			if !rep.AlreadyMigrated || rep.ActivationSnapshotID != "" {
 				t.Fatalf("retry after an applied marker = %+v, want already migrated", rep)
 			}
@@ -372,8 +373,8 @@ func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 				}
 				crash := captureState(t, crashing.crash, fx.layout)
 				readerComplete := readerIndexComplete(t, crashing.crash, fx.layout)
-				if !b.activated && (crash.report.IndexComplete || readerComplete) {
-					t.Fatalf("state before the activation commits reports a complete index: %+v", crash.report)
+				if !b.activated && (crash.report.IndexComplete || readerComplete || crash.report.IndexMarkerPresent) {
+					t.Fatalf("state before the activation commits reports a complete index or holds a marker: %+v", crash.report)
 				}
 				b.crashed(t, before, crash, readerComplete)
 
@@ -381,18 +382,20 @@ func TestMigrateIndexFirst_RestartsAtEachPublicationBoundary(t *testing.T) {
 				if err != nil {
 					t.Fatalf("restart after %s = %v", b.name, err)
 				}
+				activation := assertRestartedState(t, crashing.crash, fx.layout, before)
 				if b.rerun != nil {
-					b.rerun(t, crash, rep)
+					b.rerun(t, crashing.crash, crash, rep)
+				} else if rep.ActivationSnapshotID != activation || rep.HeadID != activation {
+					t.Fatalf("restart report = %+v, want the committed activation %s", rep, activation)
 				}
-				assertRestartedState(t, crashing.crash, fx.layout, before)
 			})
 		}
 	}
 }
 
 // assertRestartedState checks the restarted store against the state before
-// the migration.
-func assertRestartedState(t *testing.T, store lode.Store, layout lode.Layout, before datasetState) {
+// the migration, and returns the one activation the restart left committed.
+func assertRestartedState(t *testing.T, store lode.Store, layout lode.Layout, before datasetState) lode.SnapshotID {
 	t.Helper()
 	after := captureState(t, store, layout)
 	for id, objects := range before.objects {
@@ -428,6 +431,30 @@ func assertRestartedState(t *testing.T, store lode.Store, layout lode.Layout, be
 	if err != nil || !again.AlreadyMigrated || again.ActivationSnapshotID != "" {
 		t.Fatalf("migration after the restart = %+v, %v; want already migrated", again, err)
 	}
+	return added[0]
+}
+
+// assertCompletedFromStaged requires that the restart published the pending
+// activation by persisting its staged manifest byte for byte as the
+// canonical manifest and deleting its staged copy (CONTRACT_CORE.md §Head
+// Pointer).
+func assertCompletedFromStaged(t *testing.T, store lode.Store, crash datasetState, id lode.SnapshotID) {
+	t.Helper()
+	var stagedKey, stagedBody string
+	for key, body := range crash.staged {
+		if strings.Contains(key, string(id)) {
+			stagedKey, stagedBody = key, body
+		}
+	}
+	if stagedKey == "" {
+		t.Fatalf("crash state holds no staged attempt of the pending activation %s", id)
+	}
+	if got := string(readRaw(t, store, budgetGrammar.ManifestPath(budgetDataset, string(id)))); got != stagedBody {
+		t.Fatalf("canonical manifest of %s differs from its staged attempt:\nstaged    %s\ncanonical %s", id, stagedBody, got)
+	}
+	if ok, err := store.Exists(t.Context(), stagedKey); err != nil || ok {
+		t.Fatalf("staged copy %s of the completed activation remains (%v)", stagedKey, err)
+	}
 }
 
 // assertMarkerThrough decodes the stored marker and requires the index-first
@@ -443,8 +470,24 @@ func assertMarkerThrough(t *testing.T, store lode.Store, activation lode.Snapsho
 	}
 }
 
+// putRecorder records the key of every Put it forwards.
+type putRecorder struct {
+	lode.Store
+	mu   sync.Mutex
+	keys []string
+}
+
+func (s *putRecorder) Put(ctx context.Context, key string, r io.Reader) error {
+	s.mu.Lock()
+	s.keys = append(s.keys, key)
+	s.mu.Unlock()
+	return s.Store.Put(ctx, key, r)
+}
+
 // A snapshot that expires between an interrupted migration and its restart
-// stays expired: the restart repairs no manifest or reference of it.
+// stays expired: the restart writes no manifest or reference of it, its
+// tombstone stays byte for byte, and the restart still completes the index
+// for readers.
 func TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption(t *testing.T) {
 	t.Parallel()
 	fx := buildRestartFixture(t)
@@ -461,19 +504,38 @@ func TestMigrateIndexFirst_RestartRespectsAnExpiryAfterTheInterruption(t *testin
 	if _, err := ds.Expire(t.Context(), lode.ExpireRequest{IDs: []lode.SnapshotID{expired}}); err != nil {
 		t.Fatalf("expire %s between interruption and restart: %v", expired, err)
 	}
-	if _, err := maintain.MigrateIndexFirst(t.Context(), lode.Use(crashing.crash), budgetDataset); err != nil {
+	tombKey := budgetGrammar.TombstonePath(budgetDataset, string(expired))
+	tomb := readRaw(t, crashing.crash, tombKey)
+
+	recorder := &putRecorder{Store: crashing.crash}
+	rep, err := maintain.MigrateIndexFirst(t.Context(), lode.Use[lode.Store](recorder), budgetDataset)
+	if err != nil {
 		t.Fatalf("restart after the expiry = %v", err)
 	}
-	for key := range storeContents(t, crashing.crash) {
-		sp, ok := budgetGrammar.Parse(key)
-		if ok && sp.Snapshot == string(expired) && (sp.Kind == datasetlayout.ManifestLeaf || sp.Kind == datasetlayout.ReferenceLeaf) {
-			t.Fatalf("restart resurrected %s of the expired snapshot", key)
+	for _, key := range recorder.keys {
+		if isArtifactOf(key, expired) {
+			t.Fatalf("restart wrote %s of the expired snapshot", key)
 		}
 	}
-	rep, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](crashing.crash), budgetDataset)
-	if err != nil || !rep.Healthy() || !rep.IndexComplete {
-		t.Fatalf("dataset after the restart = %+v, %v; want healthy and index-complete", rep, err)
+	for key := range storeContents(t, crashing.crash) {
+		if isArtifactOf(key, expired) {
+			t.Fatalf("restart left %s of the expired snapshot", key)
+		}
 	}
+	if got := readRaw(t, crashing.crash, tombKey); !bytes.Equal(got, tomb) {
+		t.Fatalf("restart changed the tombstone of %s", expired)
+	}
+	report, err := inspect.VerifyDataset(t.Context(), lode.Use[lode.ObjectStore](crashing.crash), budgetDataset)
+	if err != nil || !report.Healthy() || !report.IndexComplete || !readerIndexComplete(t, crashing.crash, fx.layout) {
+		t.Fatalf("dataset after the restart = %+v, %v; want healthy and complete to inspection and readers", report, err)
+	}
+	assertMarkerThrough(t, crashing.crash, rep.HeadID)
+}
+
+// isArtifactOf reports whether key is a manifest or a reference of snapshot id.
+func isArtifactOf(key string, id lode.SnapshotID) bool {
+	sp, ok := budgetGrammar.Parse(key)
+	return ok && sp.Snapshot == string(id) && (sp.Kind == datasetlayout.ManifestLeaf || sp.Kind == datasetlayout.ReferenceLeaf)
 }
 
 // firstRepairable returns a non-head snapshot that still lacks a reference
