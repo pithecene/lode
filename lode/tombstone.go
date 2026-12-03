@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/storepath"
 )
@@ -242,7 +243,7 @@ func (ts tombstones) readRaw(ctx context.Context, p string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read tombstone %s: %w", p, err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		return nil, fmt.Errorf("lode: failed to read tombstone %s: %w", p, err)

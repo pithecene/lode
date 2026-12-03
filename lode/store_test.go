@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/testutil"
 )
 
@@ -187,7 +188,7 @@ func TestStore_Delete(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer closer(held)()
+			defer errs.DiscardClose(held)
 
 			if err := store.Delete(ctx, "test/held.txt"); err != nil {
 				t.Fatalf("Delete with an open reader: %v", err)
@@ -455,7 +456,7 @@ func TestStore_ReaderAt(t *testing.T) {
 			}
 			// Close if the ReaderAt implements io.Closer (consistency with fsStore pattern)
 			if c, ok := ra.(io.Closer); ok {
-				defer closer(c)()
+				defer errs.DiscardClose(c)
 			}
 
 			buf := make([]byte, 5)
@@ -562,7 +563,7 @@ func readOrAbsent(t *testing.T, store Store, path string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		t.Fatal(err)

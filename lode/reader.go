@@ -151,7 +151,7 @@ func isPointerRemoved(ctx context.Context, store ObjectStore, pointer string) (b
 	if err != nil {
 		return false, err
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		return false, fmt.Errorf("lode: failed to read latest pointer: %w", err)

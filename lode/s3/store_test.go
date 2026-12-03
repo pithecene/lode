@@ -297,7 +297,7 @@ func TestStore_PutAtomic(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to create temp file: %v", err)
 		}
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 
 		if _, err := tmpFile.Write(data); err != nil {
 			t.Fatalf("failed to write temp file: %v", err)
@@ -420,7 +420,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to create temp file: %v", err)
 		}
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 
 		if _, err := tmpFile.Write(data); err != nil {
 			t.Fatalf("failed to write temp file: %v", err)
@@ -468,7 +468,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 
 		// Now try multipart to same path - should fail at preflight
 		tmpFile, _ := os.CreateTemp(t.TempDir(), "test-*")
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 		writeAndRewind(t, tmpFile, []byte("new data"))
 
 		err = store.putMultipartFromFile(ctx, "existing.bin", tmpFile, 8)
@@ -500,7 +500,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 		}
 
 		tmpFile, _ := os.CreateTemp(t.TempDir(), "test-*")
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 		writeAndRewind(t, tmpFile, data)
 
 		err := store.putMultipartFromFile(ctx, "large-file.bin", tmpFile, int64(size))
@@ -513,7 +513,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Get failed: %v", err)
 		}
-		defer closer(rc)()
+		defer errs.DiscardClose(rc)
 
 		retrieved, err := io.ReadAll(rc)
 		if err != nil {
@@ -545,7 +545,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 		data := make([]byte, size)
 
 		tmpFile, _ := os.CreateTemp(t.TempDir(), "test-*")
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 		writeAndRewind(t, tmpFile, data)
 
 		// Call multipart path directly - should fail due to simulated UploadPart failure
@@ -614,7 +614,7 @@ func TestStore_PutMultipartFromFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { errs.IgnoreError(os.Remove(tmpFile.Name())) }()
-		defer closer(tmpFile)()
+		defer errs.DiscardClose(tmpFile)
 
 		// Write data
 		data := []byte("test multipart conditional completion")
@@ -728,7 +728,7 @@ func TestStore_Get(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Get failed: %v", err)
 		}
-		defer closer(rc)()
+		defer errs.DiscardClose(rc)
 
 		data, _ := io.ReadAll(rc)
 		if string(data) != string(content) {
@@ -1470,7 +1470,7 @@ func pointerContent(t *testing.T, store *Store) string {
 	if err != nil {
 		t.Fatalf("Get ptr/latest: %v", err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		t.Fatalf("read ptr/latest: %v", err)
@@ -1715,7 +1715,7 @@ func assertStoreValue(t *testing.T, st *Store, key, want string) {
 	if err != nil {
 		t.Fatalf("Get(%q): %v", key, err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, _ := io.ReadAll(rc)
 	if string(data) != want {
 		t.Errorf("Get(%q) = %q, want %q", key, data, want)

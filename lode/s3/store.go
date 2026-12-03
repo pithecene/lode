@@ -513,7 +513,7 @@ func (s *Store) compareAndSwapByRead(ctx context.Context, fullKey, expected, rep
 		}
 		return s.mapCASError(s.putConditional(ctx, fullKey, replacement, condition{}))
 	}
-	defer closer(out.Body)()
+	defer errs.DiscardClose(out.Body)
 
 	data, err := io.ReadAll(out.Body)
 	if err != nil {
@@ -604,7 +604,7 @@ func (s *Store) ReadRange(ctx context.Context, key string, offset, length int64)
 		}
 		return nil, fmt.Errorf("s3: range read: %w", err)
 	}
-	defer closer(out.Body)()
+	defer errs.DiscardClose(out.Body)
 
 	data, err := io.ReadAll(out.Body)
 	if err != nil {
@@ -670,7 +670,7 @@ func (r *readerAt) ReadAt(p []byte, off int64) (n int, err error) {
 		}
 		return 0, fmt.Errorf("s3: range read: %w", err)
 	}
-	defer closer(out.Body)()
+	defer errs.DiscardClose(out.Body)
 
 	n, err = io.ReadFull(out.Body, p)
 	if errors.Is(err, io.ErrUnexpectedEOF) {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
 	"github.com/pithecene/lode/internal/partref"
 )
@@ -224,7 +225,7 @@ func (d *dataset) readCanonical(ctx context.Context, id SnapshotID, p string) ([
 	if err != nil {
 		return nil, nil, err
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("lode: failed to read manifest %s: %w", p, err)

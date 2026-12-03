@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/pithecene/lode/internal/errs"
 )
 
 // TestFSStore_CompareAndSwap_Replacement covers the replacements that are
@@ -39,7 +41,7 @@ func TestFSStore_CompareAndSwap_Replacement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer closer(held)()
+				defer errs.DiscardClose(held)
 			}
 			if err := cw.CompareAndSwap(ctx, tt.path, "snap-1", "snap-2"); err != nil {
 				t.Fatalf("CompareAndSwap replacement: %v", err)
@@ -48,7 +50,7 @@ func TestFSStore_CompareAndSwap_Replacement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer closer(rc)()
+			defer errs.DiscardClose(rc)
 			if data, _ := io.ReadAll(rc); string(data) != "snap-2" {
 				t.Errorf("pointer = %q, want snap-2", data)
 			}

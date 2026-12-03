@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/lode"
 
 	"github.com/go-openapi/testify/v2/assert"
@@ -135,7 +136,7 @@ func readString(t *testing.T, store *Store, key string) string {
 	if err != nil {
 		t.Fatalf("get %s: %v", key, err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		t.Fatalf("read %s: %v", key, err)

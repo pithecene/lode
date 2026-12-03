@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/storepath"
 	"github.com/pithecene/lode/internal/validate"
 )
@@ -398,7 +399,7 @@ func (s singleProcessRangeStore) ReaderAt(ctx context.Context, path string) (io.
 		// A journal handle can keep serving stale bytes after replacement.
 		// Resolve the logical key on every read instead of retaining it.
 		if closable {
-			closer(c)()
+			errs.DiscardClose(c)
 		}
 		ra, c = nil, nil
 	}
@@ -447,7 +448,7 @@ func (r *singleProcessReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if c, ok := ra.(io.Closer); ok {
-		defer closer(c)()
+		defer errs.DiscardClose(c)
 	}
 	return ra.ReadAt(p, off)
 }
@@ -611,7 +612,7 @@ func (s *singleProcessStore) readRawLocked(ctx context.Context, path string) (st
 	if err != nil {
 		return "", false, fmt.Errorf("single-process cas read: %w", err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		return "", false, fmt.Errorf("lode: single-process cas read: %w", err)

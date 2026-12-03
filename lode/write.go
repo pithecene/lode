@@ -234,7 +234,7 @@ func (d *dataset) readRawBytes(ctx context.Context, path string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	return io.ReadAll(rc)
 }
 
