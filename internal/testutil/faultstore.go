@@ -147,7 +147,8 @@ func (f *FaultStore) SetCASBlock(ch chan struct{}) {
 	f.casBlock = ch
 }
 
-// SetBeforeCAS sets a hook called after recording but before blocking.
+// SetBeforeCAS sets a hook called before the block, the injected error,
+// and the inner CompareAndSwap.
 func (f *FaultStore) SetBeforeCAS(hook func(path string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
