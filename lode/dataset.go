@@ -735,7 +735,7 @@ func (d *dataset) readObject(ctx context.Context, m *Manifest, obj ObjectRef, de
 	if err != nil {
 		return err
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 
 	if err := decode(rc); err != nil {
 		return rc.verifyOnError(err)

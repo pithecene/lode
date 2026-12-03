@@ -754,7 +754,7 @@ func TestPutResult_CallerCancelKeepsCause(t *testing.T) {
 	putCtx, cancelPut := context.WithCancel(callerCtx)
 	defer cancelPut()
 	pr, pw := io.Pipe()
-	defer closer(pw)()
+	defer errs.DiscardClose(pw)
 
 	var put putResult
 	put.start(putCtx, callerCtx, readOnlyPutStore{Store: NewMemory()}, "data.bin", pr)

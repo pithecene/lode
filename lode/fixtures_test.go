@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/history"
 )
 
@@ -103,7 +104,7 @@ func moveObject(t *testing.T, store Store, from, to string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	if err := store.Put(t.Context(), to, rc); err != nil {
 		t.Fatal(err)
 	}

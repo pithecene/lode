@@ -306,7 +306,7 @@ func (c *parquetCodec[T]) Decode(r io.Reader) ([]T, error) {
 	}
 
 	reader := parquet.NewReader(file)
-	defer closer(reader)()
+	defer errs.DiscardClose(reader)
 
 	records := make([]T, 0, numRows)
 	rows := make([]parquet.Row, 100)

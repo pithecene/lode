@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/testutil"
 
 	"github.com/go-openapi/testify/v2/assert"
@@ -113,7 +114,7 @@ var replacementReads = []struct {
 		if err != nil {
 			return err.Error()
 		}
-		defer closer(rc)()
+		defer errs.DiscardClose(rc)
 		data, _ := io.ReadAll(rc)
 		return string(data)
 	}},
@@ -687,7 +688,7 @@ func TestSingleProcess_JournalReaderAtRecoversFS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(ra.(io.Closer))()
+	defer errs.DiscardClose(ra.(io.Closer))
 	if err := store.CompareAndSwap(ctx, path, "old", "new"); err != nil {
 		t.Fatal(err)
 	}

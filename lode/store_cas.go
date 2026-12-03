@@ -36,7 +36,7 @@ func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacemen
 	if err != nil {
 		return fmt.Errorf("fs: open lock file: %w", err)
 	}
-	defer closer(lockFile)()
+	defer errs.DiscardClose(lockFile)
 
 	unlock, err := lockExclusive(ctx, lockFile)
 	if err != nil {

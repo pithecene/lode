@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/testutil"
 )
 
@@ -34,7 +35,7 @@ func TestFSCAS_HonorsContextCancellationWhileContended(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(holder)()
+	defer errs.DiscardClose(holder)
 
 	unlock, err := lockExclusive(ctx, holder)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pithecene/lode/internal/errs"
 	"github.com/pithecene/lode/internal/testutil"
 )
 
@@ -53,7 +54,7 @@ func TestView_Objects(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenObject: %v", err)
 		}
-		defer closer(rc)()
+		defer errs.DiscardClose(rc)
 
 		got, err := io.ReadAll(rc)
 		if err != nil {

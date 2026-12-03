@@ -458,7 +458,7 @@ func (f *fsStore) ReadRange(_ context.Context, path string, offset, length int64
 	if err != nil {
 		return nil, err
 	}
-	defer closer(file)()
+	defer errs.DiscardClose(file)
 
 	info, err := file.Stat()
 	if err != nil {

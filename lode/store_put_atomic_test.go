@@ -62,7 +62,7 @@ func assertPutAllOrNothing(t *testing.T, store RangeStore) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	got, err := io.ReadAll(rc)
 	if err != nil || string(got) != "complete" {
 		t.Fatalf("Get after retry: got %q, %v; want \"complete\"", got, err)
@@ -77,7 +77,7 @@ func assertPutAllOrNothing(t *testing.T, store RangeStore) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	if got, _ := io.ReadAll(rc); string(got) != "complete" {
 		t.Fatalf("existing object altered by failed Put: %q", got)
 	}
@@ -183,7 +183,7 @@ func TestFSStore_Put_PublishesAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closer(rc)()
+	defer errs.DiscardClose(rc)
 	if got, _ := io.ReadAll(rc); string(got) != "first half second half" {
 		t.Fatalf("Get after the Put = %q", got)
 	}
