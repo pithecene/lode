@@ -107,6 +107,11 @@ the release's tag with the previous release's, so it shows each commit of
 the release, and the notes therefore hold no list of pull requests. A link
 to a pull request, an issue, or a guide stands in the entry that it serves.
 
+The tags of v0.17.1 through v0.20.0 still hold a References section,
+because a published tag keeps its message, and the bodies of those
+releases on GitHub no longer hold it. A maintainer who restores one of
+those bodies from its tag removes the section again.
+
 ## Architecture
 
 - `AGENTS.md`: guardrails for AI agents
