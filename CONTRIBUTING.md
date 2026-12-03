@@ -96,6 +96,17 @@ refactor(layout): ♻️ extract hive partition logic
 - PR titles follow the same format as commit messages.
 - Keep each PR focused on a single concern.
 
+## Releases
+
+The notes of a release are the message of its annotated tag. The release
+workflow extracts them with `scripts/release-notes.sh`, checks them, and
+publishes them as the body of the release.
+
+The notes hold no References section. Their Full Changelog link compares
+the release's tag with the previous release's, so it shows each commit of
+the release, and the notes therefore hold no list of pull requests. A link
+to a pull request, an issue, or a guide stands in the entry that it serves.
+
 ## Architecture
 
 - `AGENTS.md`: guardrails for AI agents
