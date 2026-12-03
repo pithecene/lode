@@ -51,31 +51,22 @@ type FaultStore struct {
 	getErr      error
 	getErrMatch string // if set, only inject getErr on paths containing this substring
 	deleteErr   error
-	existsErr   error
-	listErr     error
 
 	// Call observation: tracks which methods were called
 	putCalls    []string
 	getCalls    []string
 	deleteCalls []string
-	existsCalls []string
 	listCalls   []string
 
-	// Blocking: channels to synchronize test assertions with operations
-	putBlock    chan struct{} // if non-nil, Put blocks until closed
-	deleteBlock chan struct{} // if non-nil, Delete blocks until closed
-
-	// Pre-call hooks: called after recording but before blocking
+	// Pre-call hooks: called after recording
 	beforePut func(path string)
 
 	// Post-call hooks: called after operation completes (before returning)
-	afterPut    func(path string, err error)
-	afterDelete func(path string, err error)
+	afterPut func(path string, err error)
 
 	// CAS fault injection (CompareAndSwap)
 	casErr      error
 	casErrMatch string
-	casCalls    []string
 	casBlock    chan struct{}
 	beforeCAS   func(path string)
 }
@@ -120,16 +111,8 @@ func (f *FaultStore) SetDeleteError(err error) {
 	f.deleteErr = err
 }
 
-// SetPutBlock sets a channel that Put will block on before proceeding.
-// Close the channel to unblock.
-func (f *FaultStore) SetPutBlock(ch chan struct{}) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.putBlock = ch
-}
-
-// SetBeforePut sets a hook called after recording but before blocking.
-// Use this for deterministic synchronization with blocking operations.
+// SetBeforePut sets a hook called after recording, before the injected
+// error or the inner Put. Use this for deterministic synchronization.
 func (f *FaultStore) SetBeforePut(hook func(path string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -141,13 +124,6 @@ func (f *FaultStore) SetAfterPut(hook func(path string, err error)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.afterPut = hook
-}
-
-// SetAfterDelete sets a hook called after each Delete completes.
-func (f *FaultStore) SetAfterDelete(hook func(path string, err error)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.afterDelete = hook
 }
 
 // SetCASError sets an error to be returned by CompareAndSwap calls.
@@ -171,7 +147,8 @@ func (f *FaultStore) SetCASBlock(ch chan struct{}) {
 	f.casBlock = ch
 }
 
-// SetBeforeCAS sets a hook called after recording but before blocking.
+// SetBeforeCAS sets a hook called before the block, the injected error,
+// and the inner CompareAndSwap.
 func (f *FaultStore) SetBeforeCAS(hook func(path string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -208,13 +185,6 @@ func (f *FaultStore) GetCalls() []string {
 	return append([]string(nil), f.getCalls...)
 }
 
-// CASCalls returns paths passed to CompareAndSwap.
-func (f *FaultStore) CASCalls() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.casCalls...)
-}
-
 // Reset clears all recorded calls.
 func (f *FaultStore) Reset() {
 	f.mu.Lock()
@@ -222,37 +192,25 @@ func (f *FaultStore) Reset() {
 	f.putCalls = nil
 	f.getCalls = nil
 	f.deleteCalls = nil
-	f.existsCalls = nil
 	f.listCalls = nil
-	f.casCalls = nil
 }
 
 // --- Store interface implementation ---
 
-// Put records the call, runs the put hooks and block, returns a matching
+// Put records the call, runs the put hooks, returns a matching
 // injected error, and otherwise forwards to the inner store.
 func (f *FaultStore) Put(ctx context.Context, path string, r io.Reader) error {
 	f.mu.Lock()
 	injectedErr := f.putErr
 	errMatch := f.putErrMatch
-	block := f.putBlock
 	beforeHook := f.beforePut
 	hook := f.afterPut
 	f.putCalls = append(f.putCalls, path)
 	f.mu.Unlock()
 
-	// Call beforePut hook (for deterministic sync before blocking)
+	// Call beforePut hook (for deterministic sync)
 	if beforeHook != nil {
 		beforeHook(path)
-	}
-
-	// Block if configured (useful for testing cancellation windows)
-	if block != nil {
-		select {
-		case <-block:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
 
 	// Return injected error if set (with optional path matching)
@@ -285,63 +243,30 @@ func (f *FaultStore) Get(ctx context.Context, path string) (io.ReadCloser, error
 	return f.inner.Get(ctx, path)
 }
 
-// Exists records the call and forwards unless an exists error is injected.
+// Exists forwards to the inner store.
 func (f *FaultStore) Exists(ctx context.Context, path string) (bool, error) {
-	f.mu.Lock()
-	injectedErr := f.existsErr
-	f.existsCalls = append(f.existsCalls, path)
-	f.mu.Unlock()
-
-	if injectedErr != nil {
-		return false, injectedErr
-	}
 	return f.inner.Exists(ctx, path)
 }
 
-// List records the call and forwards unless a list error is injected.
+// List records the call and forwards to the inner store.
 func (f *FaultStore) List(ctx context.Context, prefix string) ([]string, error) {
 	f.mu.Lock()
-	injectedErr := f.listErr
 	f.listCalls = append(f.listCalls, prefix)
 	f.mu.Unlock()
-
-	if injectedErr != nil {
-		return nil, injectedErr
-	}
 	return f.inner.List(ctx, prefix)
 }
 
-// Delete records the call, runs the delete block and hook, and forwards
-// unless a delete error is injected.
+// Delete records the call and forwards unless a delete error is injected.
 func (f *FaultStore) Delete(ctx context.Context, path string) error {
 	f.mu.Lock()
 	injectedErr := f.deleteErr
-	block := f.deleteBlock
-	hook := f.afterDelete
 	f.deleteCalls = append(f.deleteCalls, path)
 	f.mu.Unlock()
 
-	// Block if configured
-	if block != nil {
-		select {
-		case <-block:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
 	if injectedErr != nil {
-		if hook != nil {
-			hook(path, injectedErr)
-		}
 		return injectedErr
 	}
-
-	err := f.inner.Delete(ctx, path)
-	if hook != nil {
-		hook(path, err)
-	}
-	return err
+	return f.inner.Delete(ctx, path)
 }
 
 // ReadRange forwards to the inner store.
@@ -362,7 +287,6 @@ func (f *FaultStore) CompareAndSwap(ctx context.Context, path, expected, replace
 	errMatch := f.casErrMatch
 	block := f.casBlock
 	beforeHook := f.beforeCAS
-	f.casCalls = append(f.casCalls, path)
 	f.mu.Unlock()
 
 	if beforeHook != nil {
