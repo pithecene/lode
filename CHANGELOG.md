@@ -9,6 +9,10 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **A crafted zstd frame no longer crashes a read**: Lode upgrades `github.com/klauspost/compress` to v1.20.2, which resolves GHSA-fpmh-frq8-7rj8. In earlier releases of that module, a crafted zstd frame made the decoder panic. The decoder now returns an error, which Lode returns from the read. Lode reads data that the zstd compressor wrote with that decoder.
+
 ---
 
 ## [0.20.0] - 2026-12-01
