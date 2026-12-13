@@ -16,7 +16,7 @@ before Lode receives the v1.0 tag.
 
 ---
 
-## Current Assessment (2026-12-01)
+## Current Assessment (2026-12-13)
 
 - **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Lode v0.20.0 releases on 2026-12-01. Lode v0.20.1 releases on 2026-12-13 with a security upgrade of `github.com/klauspost/compress`. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
 - **Consumer evidence (private-A, 2026-11):** The migration completed, its structural verification reported zero issues and zero missing partition references, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
