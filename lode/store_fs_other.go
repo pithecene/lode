@@ -7,6 +7,10 @@ import (
 	"os"
 )
 
+// rootStoreSupported says whether NewFSRoot opens a store here: outside Windows an open file
+// never prevents a rename over it, so a held root keeps the file store's contract.
+const rootStoreSupported = true
+
 // openRead opens a stored object for reading. Outside Windows an open file
 // never prevents another process from replacing or deleting the object.
 func openRead(name string) (*os.File, error) {

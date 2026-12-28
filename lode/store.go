@@ -64,9 +64,10 @@ func resolveFSConfig(opts []FSOption) (fsConfig, error) {
 	return cfg, nil
 }
 
-// fsStore implements RangeStore and PrefixLister using the local filesystem.
+// fsStore implements RangeStore and PrefixLister using the local filesystem. Every name it
+// passes to its directory is relative to that directory (fsStore.resolve).
 type fsStore struct {
-	root string
+	dir  fsDir
 	sync bool
 }
 
@@ -113,42 +114,71 @@ func NewFS(root string, opts ...FSOption) (RangeStore, error) {
 	if !info.IsDir() {
 		return nil, os.ErrNotExist
 	}
-	return &fsStore{root: root, sync: cfg.sync}, nil
+	return &fsStore{dir: pathDir{root: root}, sync: cfg.sync}, nil
+}
+
+// NewFSRoot creates a filesystem-backed RangeStore in the directory that root holds open. It
+// keeps NewFS's contract, and resolves every key through root, so no key reaches a file outside
+// that directory, even where the path above the directory is replaced after the store opens.
+// The caller keeps root open while it uses the store, and closes it afterwards.
+//
+// It returns ErrRootStoreUnsupported on Windows, where an os.Root cannot open an object that a
+// later CompareAndSwap may replace while it is read.
+func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
+	if root == nil {
+		return nil, validate.Argument("fs root must not be nil")
+	}
+	if !rootStoreSupported {
+		return nil, ErrRootStoreUnsupported
+	}
+	cfg, err := resolveFSConfig(opts)
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("fs: stat root: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, os.ErrNotExist
+	}
+	return &fsStore{dir: rootDir{root: root}, sync: cfg.sync}, nil
 }
 
 func (f *fsStore) Put(_ context.Context, path string, r io.Reader) error {
-	fullPath, err := f.safePathForFile(path)
+	name, err := f.safePathForFile(path)
 	if err != nil {
 		return err
 	}
 
-	if info, err := os.Stat(fullPath); err == nil {
+	if info, err := f.dir.stat(name); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("fs: put: %q is a directory", path)
 		}
 		return ErrPathExists
 	}
 
-	dir := filepath.Dir(fullPath)
+	dir := filepath.Dir(name)
 	existing, err := f.prepareDir(dir)
 	if err != nil {
 		return err
 	}
 
-	tmp, err := createTemp(dir)
+	tmpName := tempName(dir, "")
+	tmp, err := f.dir.create(tmpName)
 	if err != nil {
 		return fmt.Errorf("fs: put: %w", err)
 	}
 	if err := writeTemp(tmp, r, f.sync); err != nil {
-		return discardTemp(tmp.Name(), err)
+		return f.discardTemp(tmpName, err)
 	}
-	if err := os.Link(tmp.Name(), fullPath); err != nil {
+	if err := f.dir.link(tmpName, name); err != nil {
 		if os.IsExist(err) {
-			return discardTemp(tmp.Name(), ErrPathExists)
+			return f.discardTemp(tmpName, ErrPathExists)
 		}
-		return discardTemp(tmp.Name(), fmt.Errorf("fs: put: %w", err))
+		return f.discardTemp(tmpName, fmt.Errorf("fs: put: %w", err))
 	}
-	errs.IgnoreError(os.Remove(tmp.Name()))
+	errs.IgnoreError(f.dir.remove(tmpName))
 	return f.syncPublishedDir(existing, dir)
 }
 
@@ -157,27 +187,29 @@ func (f *fsStore) prepareDir(dir string) (string, error) {
 	var existing string
 	if f.sync {
 		var err error
-		existing, err = deepestExistingDir(cleanDir, filepath.Clean(f.root))
+		existing, err = f.deepestExistingDir(cleanDir)
 		if err != nil {
 			return "", err
 		}
 	}
-	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+	if err := f.dir.mkdirAll(cleanDir); err != nil {
 		return "", fmt.Errorf("fs: mkdir: %w", err)
 	}
 	return existing, nil
 }
 
-func deepestExistingDir(dir, root string) (string, error) {
+// deepestExistingDir is dir, or the nearest directory above it that exists, the store's own
+// directory (".") at most.
+func (f *fsStore) deepestExistingDir(dir string) (string, error) {
 	for cur := dir; ; cur = filepath.Dir(cur) {
-		_, err := os.Stat(cur)
+		_, err := f.dir.stat(cur)
 		if err == nil {
 			return cur, nil
 		}
 		if !os.IsNotExist(err) {
 			return "", fmt.Errorf("fs: stat dir: %w", err)
 		}
-		if cur == root || filepath.Dir(cur) == cur {
+		if cur == "." {
 			return cur, nil
 		}
 	}
@@ -188,17 +220,13 @@ func (f *fsStore) syncPublishedDir(existing, dir string) error {
 		return nil
 	}
 	for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
-		if err := syncDir(cur); err != nil {
+		if err := f.dir.syncDir(cur); err != nil {
 			return err
 		}
-		if cur == existing || filepath.Dir(cur) == cur {
+		if cur == existing || cur == "." {
 			return nil
 		}
 	}
-}
-
-func createTemp(dir string) (*os.File, error) {
-	return os.OpenFile(filepath.Join(dir, tempPrefix+rand.Text()), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 }
 
 func writeTemp(tmp *os.File, r io.Reader, doSync bool) error {
@@ -215,8 +243,8 @@ func writeTemp(tmp *os.File, r io.Reader, doSync bool) error {
 	return nil
 }
 
-func discardTemp(name string, cause error) error {
-	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+func (f *fsStore) discardTemp(name string, cause error) error {
+	if err := f.dir.remove(name); err != nil && !os.IsNotExist(err) {
 		return errors.Join(cause, fmt.Errorf("fs: put: remove temporary file: %w", err))
 	}
 	return cause
@@ -229,16 +257,16 @@ func isTemporary(name string) bool {
 }
 
 func (f *fsStore) openObject(path, op string) (*os.File, error) {
-	fullPath, err := f.safePathForFile(path)
+	name, err := f.safePathForFile(path)
 	if err != nil {
 		return nil, err
 	}
-	file, err := openRead(fullPath)
+	file, err := f.dir.openRead(name)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotFound
 		}
-		if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
+		if info, statErr := f.dir.stat(name); statErr == nil && info.IsDir() {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("fs: %s: %w", op, err)
@@ -260,11 +288,11 @@ func (f *fsStore) Get(_ context.Context, path string) (io.ReadCloser, error) {
 }
 
 func (f *fsStore) Exists(_ context.Context, path string) (bool, error) {
-	fullPath, err := f.safePathForFile(path)
+	name, err := f.safePathForFile(path)
 	if err != nil {
 		return false, err
 	}
-	info, err := os.Stat(fullPath)
+	info, err := f.dir.stat(name)
 	if err == nil {
 		return !info.IsDir(), nil
 	}
@@ -284,35 +312,30 @@ func (f *fsStore) List(ctx context.Context, prefix string) ([]string, error) {
 	}
 
 	walkRoot, filter := searchPath, ""
-	if filepath.Clean(searchPath) != filepath.Clean(f.root) && !strings.HasSuffix(prefix, "/") {
+	if searchPath != "." && !strings.HasSuffix(prefix, "/") {
 		walkRoot = filepath.Dir(searchPath)
 		filter = prefix
 	}
 
-	info, err := os.Stat(walkRoot)
+	info, err := f.dir.stat(walkRoot)
 	if os.IsNotExist(err) || (err == nil && !info.IsDir()) {
 		return nil, nil
 	}
 
 	var paths []string
-	err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(f.dir.files(), filepath.ToSlash(walkRoot), func(rel string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
 			return fmt.Errorf("fs: list: %w", err)
 		}
-		if d.IsDir() || isTemporary(path) {
+		if d.IsDir() || isTemporary(rel) {
 			return nil
 		}
-		relPath, err := filepath.Rel(f.root, path)
-		if err != nil {
-			return fmt.Errorf("fs: list: %w", err)
-		}
-		rel := filepath.ToSlash(relPath)
 		if filter != "" && !strings.HasPrefix(rel, filter) {
 			return nil
 		}
@@ -336,11 +359,10 @@ func (f *fsStore) ListPrefixes(ctx context.Context, prefix string) ([]string, er
 		return nil, ErrInvalidPath
 	}
 
-	var parentDir, parentPrefix, partial string
+	parentDir, parentPrefix, partial := ".", "", ""
 	var err error
 	switch {
 	case normalized == "":
-		parentDir = f.root
 	case strings.HasSuffix(normalized, "/"):
 		dirRel := strings.TrimSuffix(normalized, "/")
 		parentDir, err = f.resolve(dirRel, false)
@@ -358,12 +380,11 @@ func (f *fsStore) ListPrefixes(ctx context.Context, prefix string) ([]string, er
 			parentPrefix = dirRel + "/"
 			partial = normalized[slash+1:]
 		} else {
-			parentDir = f.root
 			partial = normalized
 		}
 	}
 
-	info, statErr := os.Stat(parentDir)
+	info, statErr := f.dir.stat(parentDir)
 	if os.IsNotExist(statErr) || (statErr == nil && !info.IsDir()) {
 		return []string{}, nil
 	}
@@ -371,7 +392,7 @@ func (f *fsStore) ListPrefixes(ctx context.Context, prefix string) ([]string, er
 		return nil, fmt.Errorf("fs: list prefixes: %w", statErr)
 	}
 
-	entries, err := os.ReadDir(parentDir)
+	entries, err := f.dir.readDir(parentDir)
 	if os.IsNotExist(err) {
 		return []string{}, nil
 	}
@@ -389,7 +410,7 @@ func (f *fsStore) ListPrefixes(ctx context.Context, prefix string) ([]string, er
 		if !e.IsDir() || (partial != "" && !strings.HasPrefix(name, partial)) {
 			continue
 		}
-		hasObj, err := hasAnyObject(ctx, filepath.Join(parentDir, name))
+		hasObj, err := f.hasAnyObject(ctx, filepath.Join(parentDir, name))
 		if err != nil {
 			return nil, err
 		}
@@ -402,11 +423,11 @@ func (f *fsStore) ListPrefixes(ctx context.Context, prefix string) ([]string, er
 
 // hasAnyObject reports whether dir contains at least one published object,
 // returning on the first non-temporary file encountered.
-func hasAnyObject(ctx context.Context, dir string) (bool, error) {
+func (f *fsStore) hasAnyObject(ctx context.Context, dir string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := f.dir.readDir(dir)
 	if os.IsNotExist(err) {
 		return false, nil
 	}
@@ -418,7 +439,7 @@ func hasAnyObject(ctx context.Context, dir string) (bool, error) {
 			return false, err
 		}
 		if e.IsDir() {
-			ok, err := hasAnyObject(ctx, filepath.Join(dir, e.Name()))
+			ok, err := f.hasAnyObject(ctx, filepath.Join(dir, e.Name()))
 			if err != nil || ok {
 				return ok, err
 			}
@@ -432,14 +453,14 @@ func hasAnyObject(ctx context.Context, dir string) (bool, error) {
 }
 
 func (f *fsStore) Delete(_ context.Context, path string) error {
-	fullPath, err := f.safePathForFile(path)
+	name, err := f.safePathForFile(path)
 	if err != nil {
 		return err
 	}
-	if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
+	if info, statErr := f.dir.stat(name); statErr == nil && info.IsDir() {
 		return nil
 	}
-	err = os.Remove(fullPath)
+	err = f.dir.remove(name)
 	if err != nil && os.IsNotExist(err) {
 		return nil
 	}
@@ -458,7 +479,7 @@ func (f *fsStore) ReadRange(_ context.Context, path string, offset, length int64
 	if err != nil {
 		return nil, err
 	}
-	defer errs.DiscardClose(file)
+	defer closer(file)()
 
 	info, err := file.Stat()
 	if err != nil {
@@ -503,31 +524,22 @@ func isRooted(p string) bool {
 	return strings.HasPrefix(p, "/") || filepath.IsAbs(p) || filepath.VolumeName(p) != ""
 }
 
+// resolve is the name of rel in the store's directory: a clean name local to it, or "." for the
+// directory itself where allowRoot admits it. A name that would leave the directory is invalid.
 func (f *fsStore) resolve(rel string, allowRoot bool) (string, error) {
-	full := filepath.Join(f.root, filepath.FromSlash(rel))
-	absRoot, err := filepath.Abs(f.root)
-	if err != nil {
-		return "", err
-	}
-	absFull, err := filepath.Abs(full)
-	if err != nil {
-		return "", err
-	}
-	if absFull == absRoot {
+	name := filepath.Clean(filepath.FromSlash(rel))
+	if name == "." {
 		if !allowRoot {
 			return "", ErrInvalidPath
 		}
-		return f.root, nil
+		return name, nil
 	}
-	rootPrefix := absRoot
-	if !strings.HasSuffix(rootPrefix, string(filepath.Separator)) {
-		rootPrefix += string(filepath.Separator)
-	}
-	if !strings.HasPrefix(absFull, rootPrefix) {
+	if !filepath.IsLocal(name) {
 		return "", ErrInvalidPath
 	}
-	return full, nil
+	return name, nil
 }
+
 
 // -----------------------------------------------------------------------------
 // Memory Store

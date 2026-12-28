@@ -100,7 +100,7 @@ func TestCanceledPrefixScanStopsBeforeOpeningChild(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := hasAnyObject(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+	if _, err := (&fsStore{dir: pathDir{root: t.TempDir()}}).hasAnyObject(ctx, "."); !errors.Is(err, context.Canceled) {
 		t.Fatalf("scanning child directory = %v, want context.Canceled", err)
 	}
 }

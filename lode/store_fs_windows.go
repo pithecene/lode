@@ -18,6 +18,10 @@ import (
 
 const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
+// rootStoreSupported says whether NewFSRoot opens a store here. An os.Root opens files without
+// delete sharing, so a reader would block a CompareAndSwap from replacing the pointer.
+const rootStoreSupported = false
+
 // openRead opens a stored object for reading with delete sharing, so that a
 // reader never prevents a concurrent CompareAndSwap from replacing the
 // pointer or retention from deleting the object.

@@ -16,7 +16,7 @@ import (
 // on Unix, LockFileEx on Windows) while honoring ctx cancellation, and writes
 // through a temporary file and an atomic rename under the lock.
 func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacement string) error {
-	fullPath, err := f.safePathForFile(path)
+	name, err := f.safePathForFile(path)
 	if err != nil {
 		return err
 	}
@@ -24,15 +24,14 @@ func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacemen
 		return err
 	}
 
-	dir := filepath.Dir(fullPath)
+	dir := filepath.Dir(name)
 	existing, err := f.prepareDir(dir)
 	if err != nil {
 		return err
 	}
 
 	// Acquire advisory lock on companion .lock file.
-	lockPath := fullPath + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	lockFile, err := f.dir.open(name + ".lock")
 	if err != nil {
 		return fmt.Errorf("fs: open lock file: %w", err)
 	}
@@ -49,7 +48,7 @@ func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacemen
 	}
 
 	// Under lock: read current content and compare.
-	current, err := os.ReadFile(fullPath)
+	current, err := f.dir.readFile(name)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("fs: cas read pointer: %w", err)
 	}
@@ -67,38 +66,38 @@ func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacemen
 	}
 
 	// Atomic write: temp file in same directory, then rename.
-	tmp, err := os.CreateTemp(dir, tempPrefix+"cas-*")
+	tmpName := tempName(dir, "cas-")
+	tmp, err := f.dir.create(tmpName)
 	if err != nil {
 		return fmt.Errorf("fs: create temp file: %w", err)
 	}
-	tmpName := tmp.Name()
 
 	if _, err := tmp.WriteString(replacement); err != nil {
 		errs.DiscardClose(tmp)
-		errs.IgnoreError(os.Remove(tmpName))
+		errs.IgnoreError(f.dir.remove(tmpName))
 		return fmt.Errorf("fs: cas write temp: %w", err)
 	}
 	if f.sync {
 		if err := tmp.Sync(); err != nil {
 			errs.DiscardClose(tmp)
-			errs.IgnoreError(os.Remove(tmpName))
+			errs.IgnoreError(f.dir.remove(tmpName))
 			return fmt.Errorf("fs: cas sync temp: %w", err)
 		}
 	}
 	if err := tmp.Close(); err != nil {
-		errs.IgnoreError(os.Remove(tmpName))
+		errs.IgnoreError(f.dir.remove(tmpName))
 		return fmt.Errorf("fs: cas close temp: %w", err)
 	}
 
 	if err := ctx.Err(); err != nil {
-		errs.IgnoreError(os.Remove(tmpName))
+		errs.IgnoreError(f.dir.remove(tmpName))
 		return err
 	}
 
 	// replaceFile replaces the pointer even while a reader holds it open,
 	// which os.Rename cannot do on Windows.
-	if err := replaceFile(tmpName, fullPath); err != nil {
-		errs.IgnoreError(os.Remove(tmpName))
+	if err := f.dir.replace(tmpName, name); err != nil {
+		errs.IgnoreError(f.dir.remove(tmpName))
 		return fmt.Errorf("fs: cas rename: %w", err)
 	}
 	return f.syncPublishedDir(existing, dir)
