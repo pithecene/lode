@@ -25,7 +25,7 @@ before Lode receives the v1.0 tag.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
 - **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8).
 - **Renegotiated (2026-11-30):** The owner replaced §1's option-surface criterion, which counted from v0.9.1, with a four-week window, and §3's "no Dataset API changes" with a criterion bounded by the qualifying integration's observation period. Neither criterion passes on that change.
-- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2). v0.20.0 adds options only to the experimental `lode/inspect` and `lode/maintain` (D13) and leaves the manifest format unchanged, so it restarts no window. v0.20.1 upgrades a dependency and changes no API, sentinel, or format, so it restarts no window either. v0.21.0 adds the function `NewFSRoot` to the v1.0-promised surface and restarts the API surface window (§1), which passes on 2027-01-25. It adds no sentinel and no option, and it leaves the manifest format unchanged, so the other windows stand.
+- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows (§1, §2). The sentinel, option, and format windows elapsed on 2026-12-27, and their criteria await recorded evidence. v0.20.0 adds options only to the experimental `lode/inspect` and `lode/maintain` (D13) and leaves the manifest format unchanged, so it restarts no window. v0.20.1 upgrades a dependency and changes no API, sentinel, or format, so it restarts no window either. v0.21.0 adds the function `NewFSRoot` to the v1.0-promised surface and restarts the API surface window (§1), which passes on 2027-01-25. It adds no sentinel and no option and leaves the manifest format unchanged.
 - **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
 
@@ -135,11 +135,11 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Evidence:** v0.18.3 adds the dataset option `WithRecordedComponents()`, which Quarry's zstd and SHA-256 writers (quarry#424) needed. No existing signature changes. (2026-11-21, lode)
   - **Evidence:** lode#436 adds `ManifestListOptions.Prefetch`, a bounded prefetch of manifest loads. No existing signature changes, and the manifest format stays the same. (2026-11-26, lode)
   - **Evidence:** v0.19.0 (D13) adds `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and protocol constants in `lode`, and places inspection and migration in experimental `lode/inspect` and `lode/maintain`. (2026-11-29, lode)
-  - **Evidence:** v0.21.0 adds `NewFSRoot(root *os.Root, opts ...FSOption)`, which keeps the contract of `NewFS` and changes no existing signature. Outside the Unix platforms it wraps the standard `errors.ErrUnsupported` rather than adding a sentinel. (2026-12-28, lode)
+  - **Evidence:** v0.21.0 adds `NewFSRoot(root *os.Root, opts ...FSOption)`, which keeps the contract of `NewFS` and changes no existing signature. For a valid root outside the Unix platforms it returns an error that wraps the standard `errors.ErrUnsupported`, so it adds no sentinel. (2026-12-28, lode)
   - **Issue:** lode#175
 
 - [ ] No new sentinel errors added to the v1.0-promised surface for 4+ weeks after first downstream integration (experimental Volume excluded, D9. Freeze window reset: v0.11.0 added `ErrSnapshotExpired` and `ErrHeadUncommitted`)
-  - **Status:** Time-gated. v0.18.0 released the D12 sentinels on 2026-11-20. v0.19.0 added `ErrIndexIncomplete` (D13, lode#451) on 2026-11-29 and restarted the window, which passes on 2026-12-27.
+  - **Status:** Window elapsed. v0.18.0 released the D12 sentinels on 2026-11-20. v0.19.0 added `ErrIndexIncomplete` (D13, lode#451) on 2026-11-29 and restarted the window. The four weeks ended on 2026-12-27 with no new sentinel, and v0.21.0 adds none. The criterion passes once this record holds its evidence under the Gate Rule.
   - **Evidence:** v0.18.0 (D12) adds `ErrChecksumMismatch`, `ErrNotPartitioned`, and `ErrRemoved` (shared with `volume.ErrRemoved`). It removes `ErrNoManifests`, `ErrNilIterator`, and `ErrPartitionPrefixNotSupported`. (2026-11-20, lode)
   - **Evidence:** v0.19.0 (D13) adds `ErrIndexIncomplete` for `Manifests` calls with `RequireComplete` on unmigrated or regressed Hive datasets. (2026-11-29, lode)
   - **Issue:** none
@@ -156,7 +156,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Issue:** none
 
 - [ ] No option added, removed, or changed in the v1.0-promised API for at least four weeks (experimental Volume, `lode/inspect`, and `lode/maintain` excluded, D9 and D13)
-  - **Status:** Time-gated. v0.19.0 added `WithMaxConcurrency` and `ManifestListOptions.RequireComplete` on 2026-11-29, so the window passes on 2026-12-27 if no option changes before then.
+  - **Status:** Window elapsed. v0.19.0 added `WithMaxConcurrency` and `ManifestListOptions.RequireComplete` on 2026-11-29. The four weeks ended on 2026-12-27 with no option changed, and v0.21.0 changes none. The criterion passes once this record holds its evidence under the Gate Rule.
   - **Renegotiated:** The owner replaced "Option surface of the v1.0-promised API has not expanded since v0.9.1" on 2026-11-30. D12 (v0.18.0), v0.18.3, v0.18.6, and v0.19.0 had expanded the option surface after v0.9.1, so the old wording could not pass. (2026-11-30, lode)
   - **Evidence:** v0.18.3 adds one public option, the dataset option `WithRecordedComponents()`. `WithChecksum` keeps its signature, and a writer or view that opens with a checksum without a name now fails. (2026-11-21, lode)
   - **Evidence:** v0.19.0 (D13) adds root option `WithMaxConcurrency` and listing field `ManifestListOptions.RequireComplete`. (2026-11-29, lode)
@@ -165,7 +165,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
 ### 2. Manifest Format Freeze
 
 - [ ] `Manifest` struct fields unchanged for 4+ weeks
-  - **Status:** Time-gated. v0.19.0 released manifest format `1.3.0` (`PublicationProtocol` and `PartitionIndex`, D13) on 2026-11-29, so the window passes on 2026-12-27.
+  - **Status:** Window elapsed. v0.19.0 released manifest format `1.3.0` (`PublicationProtocol` and `PartitionIndex`, D13) on 2026-11-29. The four weeks ended on 2026-12-27 with no field changed, and v0.21.0 changes none. The criterion passes once this record holds its evidence under the Gate Rule.
   - **Evidence:** Format `1.2.0`, released in v0.18.0, replaces `files` (`[]FileRef`) with `objects` (`[]ObjectRef`) and `paths` (`ManifestPaths`) with `flat` (`bool`). It reads formats `1.0.0` and `1.1.0` in place for standard or flat layouts with standard internal names, and datasets with custom internal names require [migration](../../PUBLIC_API.md#upgrading-a-dataset-with-custom-internal-names). (2026-11-20, lode)
   - **Evidence:** Format `1.3.0`, released in v0.19.0, adds `PublicationProtocol` and `PartitionIndex` for index-first Hive partition references while reading `1.0.0`, `1.1.0`, and `1.2.0` datasets in place. (2026-11-29, lode)
   - **Issue:** none
