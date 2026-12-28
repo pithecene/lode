@@ -100,14 +100,7 @@ func TestFSRoot_WritesStayInTheOpenedDirectory(t *testing.T) {
 // an object and never what it points at.
 func TestFSRoot_AnOutwardLinkLeadsNowhere(t *testing.T) {
 	t.Parallel()
-	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("s"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(dir, "out")); err != nil {
-		t.Skipf("the platform makes no symbolic link: %v", err)
-	}
+	dir, outside := linkedStore(t, "out", "secret")
 	if err := os.WriteFile(filepath.Join(dir, "inside"), []byte("i"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +123,21 @@ func TestFSRoot_AnOutwardLinkLeadsNowhere(t *testing.T) {
 			t.Errorf("%s store: List = %v, want %v", name, got, want)
 		}
 	}
+}
+
+// linkedStore is a store directory whose entry link is a symbolic link to another directory, target,
+// which holds the file named file. It skips the test where the platform makes no link.
+func linkedStore(t *testing.T, link, file string) (dir, target string) {
+	t.Helper()
+	target = t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, file), []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir = t.TempDir()
+	if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+		t.Skipf("the platform makes no symbolic link: %v", err)
+	}
+	return dir, target
 }
 
 // mustFS is a store opened by the path dir.
@@ -247,14 +255,7 @@ func TestFS_ListsThroughALinkToItsDirectory(t *testing.T) {
 // the prefix: the link is an object of its own name, and the walk never enters it.
 func TestFS_ListAtALinkKeepsItsPrefix(t *testing.T) {
 	t.Parallel()
-	target := t.TempDir()
-	if err := os.WriteFile(filepath.Join(target, "x"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	if err := os.Symlink(target, filepath.Join(dir, "alias")); err != nil {
-		t.Skipf("the platform makes no symbolic link: %v", err)
-	}
+	dir, _ := linkedStore(t, "alias", "x")
 	stores := map[string]RangeStore{"path": mustFS(t, dir)}
 	if rootStoreSupported {
 		stores["root"] = openFSRootAt(t, dir)
