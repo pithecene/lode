@@ -87,7 +87,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 | `lode.ErrPathExists` | Storage (`Put`) | Attempt to write to an already-populated immutable key |
 | `lode.ErrInvalidPath` | Storage, `ParsePartitionPath`, `ListPartitions`, `Expire` | Empty, rooted, or escaping path/prefix, non-canonical partition path, or invalid `ReadRange` bounds |
 | `lode.ErrRangeReadNotSupported` | `ReaderAt` on dataset handles and views | Underlying `Store` does not implement `RangeReader` |
-| `errors.ErrUnsupported` | `NewFSRoot` | The platform opens no filesystem store through an `*os.Root`: on Windows an open file would block the pointer's replacement, and on js, plan9 and wasip1 no root is guaranteed to keep its directory across a rename, as a WASI runtime may not |
+| `errors.ErrUnsupported` | `NewFSRoot`, filesystem `CompareAndSwap` | From `NewFSRoot`, the platform opens no filesystem store through an `*os.Root`: on Windows a reader that holds the pointer open would block its replacement, and on js, plan9 and wasip1 no root is guaranteed to keep its directory across a rename, as a WASI runtime may not. From `CompareAndSwap`, the platform has no file locking |
 | `lode.ErrReadOnly` | `ReadRoot` store wrapper | `Put`, `Delete`, or `CompareAndSwap` called through a read-only root's store |
 
 ---
