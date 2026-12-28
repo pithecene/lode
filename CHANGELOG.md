@@ -11,7 +11,7 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **A filesystem store opens through an `*os.Root`**: `NewFSRoot(root, opts...)` keeps the contract of `NewFS` and resolves every key through the root that the caller holds. A caller that holds a directory through an `os.Root` can store objects in it, and no key or symbolic link resolves outside that directory, even after the path above it changes. Outside the Unix platforms it returns `ErrRootStoreUnsupported`: on Windows a file that an `os.Root` opens would block the replacement of the `latest` pointer, and on js, plan9 and wasip1 a root does not keep its directory across a rename. `examples/root_store` shows the call.
+- **A filesystem store opens through an `*os.Root`**: `NewFSRoot(root, opts...)` keeps the contract of `NewFS` and resolves every key through the root that the caller holds. A caller that holds a directory through an `os.Root` can store objects in it, and no key or symbolic link resolves outside that directory, even after the path above it changes. Outside the Unix platforms it returns `ErrRootStoreUnsupported`: on Windows a file that an `os.Root` opens would block the replacement of the `latest` pointer, and on js, plan9 and wasip1 no root is guaranteed to keep its directory across a rename, as a WASI runtime may not. `examples/root_store` shows the call.
 
 ---
 

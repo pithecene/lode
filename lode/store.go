@@ -122,20 +122,20 @@ func NewFS(root string, opts ...FSOption) (RangeStore, error) {
 // file inside the directory stays the file system's. The caller keeps root open while it uses
 // the store, and closes it afterwards.
 //
-// A nil root, or one that os.OpenRoot did not open, is ErrInvalidArgument. Outside the Unix
-// platforms it returns ErrRootStoreUnsupported: on Windows an os.Root opens objects that a later
-// CompareAndSwap could not replace while they are read, and on js, plan9 and wasip1 a root does
-// not keep its directory across a rename.
+// A nil or zero root, or a nil option, is ErrInvalidArgument. Outside the Unix platforms it returns
+// ErrRootStoreUnsupported: on Windows an os.Root opens objects that a later CompareAndSwap could
+// not replace while they are read, and on js, plan9 and wasip1 no root is guaranteed to keep its
+// directory across a rename, as a WASI runtime may not.
 func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
 	if root == nil || *root == (os.Root{}) {
-		return nil, validate.Argument("fs root must be opened by os.OpenRoot")
-	}
-	if !rootStoreSupported {
-		return nil, ErrRootStoreUnsupported
+		return nil, validate.Argument("fs root must not be nil or zero")
 	}
 	cfg, err := resolveFSConfig(opts)
 	if err != nil {
 		return nil, err
+	}
+	if !rootStoreSupported {
+		return nil, ErrRootStoreUnsupported
 	}
 	info, err := root.Stat(".")
 	if err != nil {

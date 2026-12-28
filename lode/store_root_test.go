@@ -185,6 +185,14 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 			t.Errorf("NewFSRoot(%s root) = %v, want %v", name, err, ErrInvalidArgument)
 		}
 	}
+	opened, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	if _, err := NewFSRoot(opened, nil); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("NewFSRoot with a nil option = %v, want %v", err, ErrInvalidArgument)
+	}
 	unsupported := slices.Contains([]string{"windows", "js", "plan9", "wasip1"}, runtime.GOOS)
 	if unsupported == rootStoreSupported {
 		t.Fatalf("rootStoreSupported is %t on %s", rootStoreSupported, runtime.GOOS)
