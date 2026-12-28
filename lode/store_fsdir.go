@@ -68,7 +68,9 @@ func (d pathDir) readFile(name string) ([]byte, error) {
 	return os.ReadFile(d.path(name)) //nolint:gosec // name is local to the store's root
 }
 
-func (d pathDir) link(oldname, newname string) error { return os.Link(d.path(oldname), d.path(newname)) }
+func (d pathDir) link(oldname, newname string) error {
+	return os.Link(d.path(oldname), d.path(newname))
+}
 
 func (d pathDir) replace(from, to string) error { return replaceFile(d.path(from), d.path(to)) }
 

@@ -36,10 +36,12 @@ type storeBackend struct {
 // storeBackends are the built-in stores every shared store test runs on.
 var storeBackends = []storeBackend{
 	{name: "fs", open: openFSStore},
+	{name: "fs root", open: openFSRootStore},
 	{name: "memory", open: func(*testing.T) RangeStore { return NewMemory() }},
 	// Prefixed stores hold the same contract as the stores they wrap
 	// (CONTRACT_STORAGE §Prefixed Stores).
 	{name: "prefixed fs", open: func(t *testing.T) RangeStore { return openPrefixed(t, Use(openFSStore(t))) }},
+	{name: "prefixed fs root", open: func(t *testing.T) RangeStore { return openPrefixed(t, Use(openFSRootStore(t))) }},
 	{name: "prefixed memory", open: func(t *testing.T) RangeStore { return openPrefixed(t, Memory()) }},
 }
 

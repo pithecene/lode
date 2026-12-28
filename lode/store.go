@@ -3,7 +3,6 @@ package lode
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -539,7 +538,6 @@ func (f *fsStore) resolve(rel string, allowRoot bool) (string, error) {
 	}
 	return name, nil
 }
-
 
 // -----------------------------------------------------------------------------
 // Memory Store
