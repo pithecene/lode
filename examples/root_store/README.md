@@ -7,7 +7,7 @@ renamed, its writes still land in the directory that the root opened.
 
 The caller owns the `*os.Root`: it keeps the root open while it uses the
 store, and closes it afterwards. Outside the Unix platforms (Windows, js, plan9,
-wasip1), `NewFSRoot` returns `lode.ErrRootStoreUnsupported`, and the example
+wasip1), `NewFSRoot` returns an error that matches `errors.ErrUnsupported`, and the example
 says so.
 
 Run with `go run ./examples/root_store`.

@@ -48,7 +48,7 @@ func run() (err error) {
 	defer func() { err = errors.Join(err, held.Close()) }()
 	store, err := lode.NewFSRoot(held)
 	if err != nil {
-		if errors.Is(err, lode.ErrRootStoreUnsupported) {
+		if errors.Is(err, errors.ErrUnsupported) {
 			fmt.Println("This platform opens no filesystem store through an os.Root.")
 			return nil
 		}

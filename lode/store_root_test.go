@@ -212,8 +212,8 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { errs.DiscardClose(root) })
-		if _, err := NewFSRoot(root); !errors.Is(err, ErrRootStoreUnsupported) {
-			t.Errorf("NewFSRoot on %s = %v, want %v", runtime.GOOS, err, ErrRootStoreUnsupported)
+		if _, err := NewFSRoot(root); !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("NewFSRoot on %s = %v, want %v", runtime.GOOS, err, errors.ErrUnsupported)
 		}
 		return
 	}

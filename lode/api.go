@@ -537,9 +537,6 @@ var (
 	// ErrPathExists indicates an attempt to write to an existing path.
 	ErrPathExists = errors.New("path exists")
 
-	// ErrRootStoreUnsupported indicates that NewFSRoot is unavailable on this platform.
-	ErrRootStoreUnsupported = errors.New("fs root store not supported on this platform")
-
 	// ErrRangeReadNotSupported indicates the store does not support range reads.
 	ErrRangeReadNotSupported = errors.New("range read not supported")
 

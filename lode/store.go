@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -123,9 +124,10 @@ func NewFS(root string, opts ...FSOption) (RangeStore, error) {
 // the store, and closes it afterwards.
 //
 // A nil or zero root, or a nil option, is ErrInvalidArgument. Outside the Unix platforms it returns
-// ErrRootStoreUnsupported: on Windows an os.Root opens objects that a later CompareAndSwap could
-// not replace while they are read, and on js, plan9 and wasip1 no root is guaranteed to keep its
-// directory across a rename, as a WASI runtime may not.
+// an error that matches errors.ErrUnsupported, as CompareAndSwap does without file locks. On
+// Windows an os.Root opens objects that a later CompareAndSwap could not replace while they are
+// read, and on js, plan9 and wasip1 no root is guaranteed to keep its directory across a rename,
+// as a WASI runtime may not.
 func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
 	if root == nil || *root == (os.Root{}) {
 		return nil, validate.Argument("fs root must not be nil or zero")
@@ -135,7 +137,7 @@ func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
 		return nil, err
 	}
 	if !rootStoreSupported {
-		return nil, ErrRootStoreUnsupported
+		return nil, fmt.Errorf("fs: root store on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 	}
 	info, err := root.Stat(".")
 	if err != nil {

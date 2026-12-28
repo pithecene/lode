@@ -423,7 +423,7 @@ configures `inspect.VerifyDataset`, and `maintain.Option` configures
   holds open. Every key resolves relative to that directory, and no key or
   symbolic link resolves outside it, even after the path above it changes. The
   caller closes the root after the store's last use. Outside the Unix
-  platforms (Windows, js, plan9, wasip1) it returns `ErrRootStoreUnsupported`
+  platforms (Windows, js, plan9, wasip1) it returns an error that matches `errors.ErrUnsupported`
 - `Memory()` and `NewMemory()`: in-memory `RangeStore` (`Memory()` creates an
   isolated store per root; pass `Use(NewMemory())` to share one across roots)
 - `Use(store)`: wraps an existing `ObjectStore` or `Store` as a `Factory`
@@ -921,7 +921,6 @@ if errors.Is(err, lode.ErrNoSnapshots) {
 | `ErrCodecNotStreamable` | `Records.StreamWrite` called with a codec that does not implement `StreamingCodec` | `Records.StreamWrite` |
 | `ErrPartitioningNotSupported` | `Records.StreamWrite` called on a partitioned layout | `Records.StreamWrite` |
 | `ErrRangeReadNotSupported` | Store does not implement `RangeReader` | `ReaderAt` on handles and views |
-| `ErrRootStoreUnsupported` | The platform opens no filesystem store through an `*os.Root` (Windows, js, plan9, wasip1) | `NewFSRoot` |
 | `ErrSnapshotConflict` | Concurrent writer advanced the `latest` pointer since parent resolution | Writer handles, `RemoveDataset`, `volume` |
 | `ErrSettingsMismatch` | Handle or view settings differ from those recorded in the dataset's manifests | Opening handles/views, `Write`, `StreamWrite`, `Read` |
 | `ErrReadOnly` | Mutation attempted through a `ReadRoot` store wrapper | Views |
