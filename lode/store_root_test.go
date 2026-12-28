@@ -94,7 +94,7 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	t.Cleanup(func() { _ = root.Close() })
 	if _, err := NewFSRoot(root); !errors.Is(err, ErrRootStoreUnsupported) {
 		t.Errorf("NewFSRoot on this platform = %v, want %v", err, ErrRootStoreUnsupported)
 	}
