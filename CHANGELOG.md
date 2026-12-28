@@ -9,6 +9,10 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A filesystem store opens through an `*os.Root`**: `NewFSRoot(root, opts...)` keeps the contract of `NewFS` and resolves every key through the root that the caller holds. A caller that holds a directory through an `os.Root` can store objects in it, and no key reaches a file outside that directory, even after the path above it changes. On Windows it returns `ErrRootStoreUnsupported`, because a file that an `os.Root` opens would block the replacement of the `latest` pointer.
+
 ---
 
 ## [0.20.1] - 2026-12-13

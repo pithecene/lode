@@ -144,7 +144,8 @@ func TestFS_RootContainmentBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("safePathForFile on filesystem root = %v, want nil", err)
 	}
-	wantFile := filepath.Join(rootPath, "a", "b.txt")
+	// A name stays relative to the store's directory, which resolves it.
+	wantFile := filepath.Join("a", "b.txt")
 	if gotFile != wantFile {
 		t.Errorf("safePathForFile = %q, want %q", gotFile, wantFile)
 	}

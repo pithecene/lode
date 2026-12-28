@@ -41,7 +41,7 @@ existing object.
 - `Put` MUST publish objects atomically so concurrent `Get`, `Exists`, and
   `List` calls observe either the complete object or `ErrNotFound`, never a
   partially written object.
-  - `FS` (`NewFS`) writes to a `.lode-tmp-*` file in the target directory and
+  - `FS` (`NewFS`, `NewFSRoot`) writes to a `.lode-tmp-*` file in the target directory and
     publishes via `os.Link` (failing with `ErrPathExists` if the target
     exists, and requiring a filesystem that supports hard links). When
     configured with `WithSync()` (`FSOption`), `FS` `fsync`s the temporary
@@ -145,6 +145,10 @@ validated as a single canonical path segment (non-empty, not `.` or `..`, no
 | `WithAnchor` `SnapshotID` | `WithAnchor(id)` | `ErrInvalidArgument` |
 | `SnapshotID` / `volume.SnapshotID` lookup | `Snapshot`, `Read`, `volume.Reader.Snapshot`, `volume.Reader.ReadAt` | `ErrNotFound` |
 
+A store from `NewFSRoot` resolves every key through the `*os.Root` that the
+caller holds. A key therefore never reaches a file outside the directory that
+the root opened, even after the path above that directory names another one.
+
 ---
 
 ## Prefixed and Single-Process Wrappers
@@ -210,7 +214,7 @@ type ConditionalWriter interface {
 - **Cancellation**: `CompareAndSwap` MUST honor `ctx` cancellation while
   waiting to acquire contention locks and MUST NOT publish `replacement` if
   `ctx` is already canceled before the atomic publication step.
-- **Filesystem (`FS` / `NewFS`)**: acquires an exclusive advisory lock on
+- **Filesystem (`FS` / `NewFS` / `NewFSRoot`)**: acquires an exclusive advisory lock on
   `<path>.lock` (`flock` on Unix, `LockFileEx` on Windows, honoring `ctx`
   cancellation while waiting; `errors.ErrUnsupported` on platforms without file
   locking), reads and compares `<path>`, writes a `.lode-tmp-cas-*` file

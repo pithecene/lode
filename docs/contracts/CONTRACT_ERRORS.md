@@ -87,6 +87,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 | `lode.ErrPathExists` | Storage (`Put`) | Attempt to write to an already-populated immutable key |
 | `lode.ErrInvalidPath` | Storage, `ParsePartitionPath`, `ListPartitions`, `Expire` | Empty, rooted, or escaping path/prefix, non-canonical partition path, or invalid `ReadRange` bounds |
 | `lode.ErrRangeReadNotSupported` | `ReaderAt` on dataset handles and views | Underlying `Store` does not implement `RangeReader` |
+| `lode.ErrRootStoreUnsupported` | `NewFSRoot` | The platform opens no filesystem store through an `*os.Root` (Windows, where an open file would block the pointer's replacement) |
 | `lode.ErrReadOnly` | `ReadRoot` store wrapper | `Put`, `Delete`, or `CompareAndSwap` called through a read-only root's store |
 
 ---
@@ -95,7 +96,7 @@ purpose so callers can handle them deterministically with `errors.Is` and
 
 | Error | Source | Meaning |
 |-------|--------|---------|
-| `lode.ErrInvalidArgument` | `Open`, `OpenReadOnly`, `FS`, `NewFS`, `Prefixed`, `s3.New`, `s3.Bucket` | `nil` factory, `nil` store, `nil` option, non-positive `WithMaxConcurrency`, missing S3 client/bucket, or invalid `Prefixed` prefix |
+| `lode.ErrInvalidArgument` | `Open`, `OpenReadOnly`, `FS`, `NewFS`, `NewFSRoot`, `Prefixed`, `s3.New`, `s3.Bucket` | `nil` factory, `nil` store, `nil` root, `nil` option, non-positive `WithMaxConcurrency`, missing S3 client/bucket, or invalid `Prefixed` prefix |
 | `lode.ErrInvalidArgument` | `Records`, `Blobs`, `RemoveDataset`, `WithAnchor` | Non-segment `DatasetID` or `WithAnchor` `SnapshotID`; `nil` codec, option, layout, compressor, or typed-nil checksum; empty codec name; empty checksum name on a writer or view; partitioned `Blobs`; invalid Hive keys or `By` binding; invalid compressor extension; out-of-range retry option |
 | `lode.ErrInvalidArgument` | `Write`, `StreamWrite`, `NewMetadata`, `volume.Writer.Commit` | `nil` `io.Reader` (`Blobs.StreamWrite`), `nil` iterator (`Records.StreamWrite`), or metadata that does not encode as a JSON object |
 | `lode.ErrInvalidArgument` | `Expire`, `Sweep` | `ExpireRequest` with all selectors unset, or `SweepRequest.Grace <= 0` |
@@ -156,7 +157,7 @@ originating component exactly once:
 | Prefix | Component |
 |--------|-----------|
 | `lode:` | Datasets, volumes, retention, validation, and shared internals |
-| `fs:` | Filesystem store (`FS`, `NewFS`) |
+| `fs:` | Filesystem store (`FS`, `NewFS`, `NewFSRoot`) |
 | `memory:` | In-memory store (`Memory`, `NewMemory`) |
 | `s3:` | S3 store (`lode/s3`) |
 | `jsonl:` | JSON Lines codec (`JSONL[T]`) |

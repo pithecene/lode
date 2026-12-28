@@ -392,7 +392,7 @@ constructor, so inapplicable options fail to compile.
 |--------|------|--------|-------|
 | `WithFlatPaths()` | `RootOption` | `Open`, `OpenReadOnly` | Places datasets at the store root (§Path Topology) |
 | `WithMaxConcurrency(n)` | `RootOption` | `Open`, `OpenReadOnly` | Bounds concurrent prefetch store reads across all handles and views of the root (default: `128`) |
-| `WithSync()` | `FSOption` | `FS`, `NewFS` | Fsyncs temporary object and pointer files and parent directories on publish |
+| `WithSync()` | `FSOption` | `FS`, `NewFS`, `NewFSRoot` | Fsyncs temporary object and pointer files and parent directories on publish |
 | `WithLayout(l)` | `ComponentOption` | Writer, View | Writer: `Unpartitioned()` (default) or `Hive(keys...)`. View: expected layout |
 | `WithCompressor(c)` | `ComponentOption` | Writer, View | Writer: compressor (default: `Uncompressed()`), which `WithRecordedComponents()` overrides for a dataset with a head. View: custom compressor matched by name |
 | `WithChecksum(c)` | `ComponentOption` | Writer, View | Writer: object checksums (default: none), which `WithRecordedComponents()` overrides for a dataset with a head. View: custom checksum matched by name |
@@ -419,6 +419,10 @@ configures `inspect.VerifyDataset`, and `maintain.Option` configures
 **Store factories and constructors:**
 - `FS(root, opts...)` and `NewFS(root, opts...)`: local filesystem
   `RangeStore` (accepting `FSOption` such as `WithSync()`)
+- `NewFSRoot(root, opts...)`: the same store in the directory that an `*os.Root`
+  holds open, so no key reaches a file outside it even after the path above it
+  changes. The caller closes the root after the store's last use. On Windows it
+  returns `ErrRootStoreUnsupported`
 - `Memory()` and `NewMemory()`: in-memory `RangeStore` (`Memory()` creates an
   isolated store per root; pass `Use(NewMemory())` to share one across roots)
 - `Use(store)`: wraps an existing `ObjectStore` or `Store` as a `Factory`
@@ -765,7 +769,7 @@ does not create root directories or S3 buckets implicitly.
 
 | Backend | Prerequisite | Example |
 |---------|--------------|---------|
-| Filesystem (`FS`, `NewFS`) | Root directory must exist on a filesystem supporting hard links | `mkdir -p /data/lode` |
+| Filesystem (`FS`, `NewFS`, `NewFSRoot`) | Root directory must exist on a filesystem supporting hard links | `mkdir -p /data/lode` |
 | S3 (`s3.Bucket`, `s3.New`) | Bucket must exist | `aws s3 mb s3://my-bucket` |
 | Memory (`Memory`, `NewMemory`) | None (in process) | — |
 
@@ -916,6 +920,7 @@ if errors.Is(err, lode.ErrNoSnapshots) {
 | `ErrCodecNotStreamable` | `Records.StreamWrite` called with a codec that does not implement `StreamingCodec` | `Records.StreamWrite` |
 | `ErrPartitioningNotSupported` | `Records.StreamWrite` called on a partitioned layout | `Records.StreamWrite` |
 | `ErrRangeReadNotSupported` | Store does not implement `RangeReader` | `ReaderAt` on handles and views |
+| `ErrRootStoreUnsupported` | The platform opens no filesystem store through an `*os.Root` (Windows) | `NewFSRoot` |
 | `ErrSnapshotConflict` | Concurrent writer advanced the `latest` pointer since parent resolution | Writer handles, `RemoveDataset`, `volume` |
 | `ErrSettingsMismatch` | Handle or view settings differ from those recorded in the dataset's manifests | Opening handles/views, `Write`, `StreamWrite`, `Read` |
 | `ErrReadOnly` | Mutation attempted through a `ReadRoot` store wrapper | Views |

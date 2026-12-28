@@ -54,6 +54,7 @@ var outsideCallees = map[string]string{
 	"lode.openRead":            "it stands for os.Open on each platform and returns an *os.PathError",
 	"lode.replaceFile":         "it stands for os.Rename on each platform and returns an *os.LinkError",
 	"lode.lockExclusive":       "it stands for flock or LockFileEx and returns the system error unchanged",
+	"lode.fsDir":               "its methods stand for the os functions and os.Root methods on one directory and return their errors unchanged",
 }
 
 // sentinelSets are struct types whose fields hold sentinel errors.
