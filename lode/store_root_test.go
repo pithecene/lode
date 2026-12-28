@@ -15,13 +15,13 @@ import (
 // the test where the platform opens no such store.
 func openFSRootStore(t *testing.T) RangeStore {
 	t.Helper()
-	store, _ := openFSRootAt(t, t.TempDir())
+	store := openFSRootAt(t, t.TempDir())
 	return store
 }
 
-// openFSRootAt opens a root on dir and a store through it with opts, and closes the root when the
-// test ends. It skips the test where the platform opens no such store.
-func openFSRootAt(t *testing.T, dir string, opts ...FSOption) (RangeStore, *os.Root) {
+// openFSRootAt is a store opened with opts through a root on dir, which closes when the test
+// ends. It skips the test where the platform opens no such store.
+func openFSRootAt(t *testing.T, dir string, opts ...FSOption) RangeStore {
 	t.Helper()
 	if !rootStoreSupported {
 		t.Skip("NewFSRoot opens no store on this platform")
@@ -35,7 +35,7 @@ func openFSRootAt(t *testing.T, dir string, opts ...FSOption) (RangeStore, *os.R
 	if err != nil {
 		t.Fatal(err)
 	}
-	return store, root
+	return store
 }
 
 // readKey is the content that store holds at key.
@@ -61,7 +61,7 @@ func TestFSRoot_WritesStayInTheOpenedDirectory(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	store, _ := openFSRootAt(t, dir, WithSync())
+	store := openFSRootAt(t, dir, WithSync())
 	moved := filepath.Join(parent, "moved")
 	if err := os.Rename(dir, moved); err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestFSRoot_AnOutwardLinkLeadsNowhere(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "inside"), []byte("i"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, _ := openFSRootAt(t, dir)
+	store := openFSRootAt(t, dir)
 	if _, err := store.Get(t.Context(), "out/secret"); err == nil {
 		t.Error("Get(out/secret) read a file outside the store's directory")
 	}
@@ -151,7 +151,7 @@ func TestFS_CompareAndSwapKeepsThePointerPrivate(t *testing.T) {
 	}
 	stores := map[string]func(t *testing.T, dir string) RangeStore{
 		"path": mustFS,
-		"root": func(t *testing.T, dir string) RangeStore { s, _ := openFSRootAt(t, dir); return s },
+		"root": func(t *testing.T, dir string) RangeStore { return openFSRootAt(t, dir) },
 	}
 	for name, open := range stores {
 		t.Run(name, func(t *testing.T) {
