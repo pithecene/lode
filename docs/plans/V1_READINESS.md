@@ -135,7 +135,7 @@ In these criteria, @pithecene observed every recorded evidence entry.
   - **Evidence:** v0.18.3 adds the dataset option `WithRecordedComponents()`, which Quarry's zstd and SHA-256 writers (quarry#424) needed. No existing signature changes. (2026-11-21, lode)
   - **Evidence:** lode#436 adds `ManifestListOptions.Prefetch`, a bounded prefetch of manifest loads. No existing signature changes, and the manifest format stays the same. (2026-11-26, lode)
   - **Evidence:** v0.19.0 (D13) adds `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and protocol constants in `lode`, and places inspection and migration in experimental `lode/inspect` and `lode/maintain`. (2026-11-29, lode)
-  - **Evidence:** v0.21.0 adds `NewFSRoot(root *os.Root, opts ...FSOption)`, which keeps the contract of `NewFS` and changes no existing signature. For a valid root outside the Unix platforms it returns an error that wraps the standard `errors.ErrUnsupported`, so it adds no sentinel. (2026-12-28, lode)
+  - **Evidence:** v0.21.0 adds `NewFSRoot(root *os.Root, opts ...FSOption)`, which keeps the contract of `NewFS` and changes no existing signature. For a valid root and valid options outside the Unix platforms it returns an error that wraps the standard `errors.ErrUnsupported`, so it adds no sentinel. (2026-12-28, lode)
   - **Issue:** lode#175
 
 - [ ] No new sentinel errors added to the v1.0-promised surface for 4+ weeks after first downstream integration (experimental Volume excluded, D9. Freeze window reset: v0.11.0 added `ErrSnapshotExpired` and `ErrHeadUncommitted`)
