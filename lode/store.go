@@ -134,14 +134,29 @@ func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := root.Stat(".")
+	info, err := statRoot(root)
 	if err != nil {
-		return nil, fmt.Errorf("fs: stat root: %w", err)
+		return nil, err
 	}
 	if !info.IsDir() {
 		return nil, os.ErrNotExist
 	}
 	return &fsStore{dir: rootDir{root: root}, sync: cfg.sync}, nil
+}
+
+// statRoot describes the directory that root holds. A zero os.Root holds none, and its methods
+// panic, so it is an invalid argument.
+func statRoot(root *os.Root) (info fs.FileInfo, err error) {
+	defer func() {
+		if recover() != nil {
+			info, err = nil, validate.Argument("fs root must be opened by os.OpenRoot")
+		}
+	}()
+	info, err = root.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("fs: stat root: %w", err)
+	}
+	return info, nil
 }
 
 func (f *fsStore) Put(_ context.Context, path string, r io.Reader) error {
@@ -164,7 +179,7 @@ func (f *fsStore) Put(_ context.Context, path string, r io.Reader) error {
 	}
 
 	tmpName := tempName(dir, "")
-	tmp, err := f.dir.create(tmpName)
+	tmp, err := f.dir.create(tmpName, 0o644)
 	if err != nil {
 		return fmt.Errorf("fs: put: %w", err)
 	}
@@ -219,13 +234,33 @@ func (f *fsStore) syncPublishedDir(existing, dir string) error {
 		return nil
 	}
 	for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
-		if err := f.dir.syncDir(cur); err != nil {
+		if err := f.syncDir(cur); err != nil {
 			return err
 		}
 		if cur == existing || cur == "." {
 			return nil
 		}
 	}
+}
+
+// syncDir flushes the entries of the named directory to stable storage, where the platform can.
+func (f *fsStore) syncDir(name string) error {
+	if !dirSyncSupported {
+		return nil
+	}
+	d, err := f.dir.openDir(name)
+	if err != nil {
+		return fmt.Errorf("fs: sync dir: %w", err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return fmt.Errorf("fs: sync dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("fs: sync dir: %w", closeErr)
+	}
+	return nil
 }
 
 func writeTemp(tmp *os.File, r io.Reader, doSync bool) error {
@@ -322,29 +357,50 @@ func (f *fsStore) List(ctx context.Context, prefix string) ([]string, error) {
 	}
 
 	var paths []string
-	err = fs.WalkDir(f.dir.files(), filepath.ToSlash(walkRoot), func(rel string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return fmt.Errorf("fs: list: %w", err)
-		}
-		if d.IsDir() || isTemporary(rel) {
-			return nil
-		}
-		if filter != "" && !strings.HasPrefix(rel, filter) {
-			return nil
+	err = f.walk(ctx, walkRoot, func(name string) {
+		rel := filepath.ToSlash(name)
+		if isTemporary(rel) || (filter != "" && !strings.HasPrefix(rel, filter)) {
+			return
 		}
 		paths = append(paths, rel)
-		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return paths, nil
+}
+
+// walk visits each file at or under name in lexical order, by its native name, without following
+// a symbolic link, as filepath.WalkDir does: a link is a file. A name that does not exist, or
+// that vanishes during the walk, holds no file.
+func (f *fsStore) walk(ctx context.Context, name string, visit func(name string)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := f.dir.lstat(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("fs: list: %w", err)
+	}
+	if !info.IsDir() {
+		visit(name)
+		return nil
+	}
+	entries, err := f.dir.readDir(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("fs: list: %w", err)
+	}
+	for _, e := range entries {
+		if err := f.walk(ctx, filepath.Join(name, e.Name()), visit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListPrefixes returns immediate child prefixes (each ending in "/") beneath
@@ -533,7 +589,7 @@ func (f *fsStore) resolve(rel string, allowRoot bool) (string, error) {
 		}
 		return name, nil
 	}
-	if !filepath.IsLocal(name) {
+	if name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) || isRooted(name) {
 		return "", ErrInvalidPath
 	}
 	return name, nil

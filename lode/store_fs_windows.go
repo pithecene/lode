@@ -18,10 +18,6 @@ import (
 
 const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
-// rootStoreSupported says whether NewFSRoot opens a store here. An os.Root opens files without
-// delete sharing, so a reader would block a CompareAndSwap from replacing the pointer.
-const rootStoreSupported = false
-
 // openRead opens a stored object for reading with delete sharing, so that a
 // reader never prevents a concurrent CompareAndSwap from replacing the
 // pointer or retention from deleting the object.
@@ -114,6 +110,6 @@ func extendedLength(p string) (string, error) {
 	}
 }
 
-// syncDir is a no-op on Windows: FlushFileBuffers on a directory handle
+// dirSyncSupported is false on Windows: FlushFileBuffers on a directory handle
 // returns ERROR_ACCESS_DENIED unless SE_BACKUP_PRIVILEGE is held.
-func syncDir(string) error { return nil }
+const dirSyncSupported = false

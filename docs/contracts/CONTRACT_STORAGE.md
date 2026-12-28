@@ -146,8 +146,10 @@ validated as a single canonical path segment (non-empty, not `.` or `..`, no
 | `SnapshotID` / `volume.SnapshotID` lookup | `Snapshot`, `Read`, `volume.Reader.Snapshot`, `volume.Reader.ReadAt` | `ErrNotFound` |
 
 A store from `NewFSRoot` resolves every key through the `*os.Root` that the
-caller holds. A key therefore never reaches a file outside the directory that
-the root opened, even after the path above that directory names another one.
+caller holds, relative to the directory that the root opened. No key and no
+symbolic link in that directory resolves to a name outside it, even after the
+path above the directory names another one. As with `os.Root`, a mount point
+or a special file inside the directory stays the file system's.
 
 ---
 

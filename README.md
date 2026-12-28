@@ -121,6 +121,10 @@ Prerequisites](PUBLIC_API.md#storage-prerequisites)).
 checksums, retention, and the experimental Volume API, and
 [`examples/`](examples/) contains complete programs.
 
+A caller that holds its storage directory through an `os.Root` opens the
+store with `lode.NewFSRoot(root)` and hands it to a root with `lode.Use`, as
+[`examples/root_store`](examples/root_store/main.go) shows.
+
 ---
 
 ## Core Ideas

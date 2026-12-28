@@ -86,6 +86,7 @@ tasks:
       - go run ./examples/depth_grid
       - go run ./examples/vector_artifacts
       - go run ./examples/retention
+      - go run ./examples/root_store
 
   snippets:
     desc: Verify runnable markdown snippets

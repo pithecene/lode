@@ -67,7 +67,8 @@ func (f *fsStore) CompareAndSwap(ctx context.Context, path, expected, replacemen
 
 	// Atomic write: temp file in same directory, then rename.
 	tmpName := tempName(dir, "cas-")
-	tmp, err := f.dir.create(tmpName)
+	// A pointer stays readable by its owner alone, as os.CreateTemp made it.
+	tmp, err := f.dir.create(tmpName, 0o600)
 	if err != nil {
 		return fmt.Errorf("fs: create temp file: %w", err)
 	}
