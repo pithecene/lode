@@ -16,16 +16,16 @@ before Lode receives the v1.0 tag.
 
 ---
 
-## Current Assessment (2026-12-13)
+## Current Assessment (2026-12-28)
 
-- **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Lode v0.20.0 releases on 2026-12-01. Lode v0.20.1 releases on 2026-12-13 with a security upgrade of `github.com/klauspost/compress`. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
+- **Releases:** Quarry v0.21.0 pins Lode v0.19.0, and both released on 2026-11-29. private-A migrated its dataset to format `1.3.0` with them. Lode v0.20.0 releases on 2026-12-01. Lode v0.20.1 releases on 2026-12-13 with a security upgrade of `github.com/klauspost/compress`. Lode v0.21.0 releases on 2026-12-28 with `NewFSRoot`, a filesystem store opened through an `os.Root`. Native AWS S3 qualification and two weeks of production Dataset snapshot reads remain open.
 - **Consumer evidence (private-A, 2026-11):** The migration completed, its structural verification reported zero issues and zero missing partition references, and one run's retrieval fell from 1,027 s to about 1 s (see private-A). That retrieval is a smoke read, not the two weeks of snapshot reads that §3 requires, and the structural verification checks no data object checksum (§10). The synthetic request budgets in [`BENCHMARKS.md`](../BENCHMARKS.md) § Maintenance scans come from in-memory fixtures and stand in for neither the consumer's workload nor native AWS S3.
 - **Holds:** The [October audit](dogfood_audit_2026-10.md) detected no corruption and zero manifest decode failures across 96,478 snapshots over 8 months on R2. Manifest format `1.3.0` reads `1.0.0`, `1.1.0`, and `1.2.0` datasets with standard internal names.
 - **Blocks (§10):** One history fork happened under CAS + retry on 2026-08-25. v0.11.0 removes its cause ([#208](https://github.com/pithecene/lode/issues/208)), and the criterion stays unmet until production observation covers v0.11.0 or later.
 - **Blocks (evidence missing):** No evidence exists yet for native AWS S3 (§6), steady-state snapshot reads (§3), or checksum-backed corruption checks in production (§10).
 - **Blocks (pending):** Three items remain open: the owner sign-off on the wire format (§2), the README status (§8), and the v1.0 CHANGELOG entry (§8).
 - **Renegotiated (2026-11-30):** The owner replaced §1's option-surface criterion, which counted from v0.9.1, with a four-week window, and §3's "no Dataset API changes" with a criterion bounded by the qualifying integration's observation period. Neither criterion passes on that change.
-- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2). v0.20.0 adds options only to the experimental `lode/inspect` and `lode/maintain` (D13) and leaves the manifest format unchanged, so it restarts no window. v0.20.1 upgrades a dependency and changes no API, sentinel, or format, so it restarts no window either.
+- **Time-gated:** v0.19.0 released D13 index-first publication and format `1.3.0` (lode#449, lode#451, lode#452, lode#453) on 2026-11-29. Those changes restarted the API surface, sentinel, and manifest format freeze windows, which pass on 2026-12-27 (§1, §2). v0.20.0 adds options only to the experimental `lode/inspect` and `lode/maintain` (D13) and leaves the manifest format unchanged, so it restarts no window. v0.20.1 upgrades a dependency and changes no API, sentinel, or format, so it restarts no window either. v0.21.0 adds the function `NewFSRoot` to the v1.0-promised surface and restarts the API surface window (§1), which passes on 2027-01-25. It adds no sentinel and no option, and it leaves the manifest format unchanged, so the other windows stand.
 - **Renegotiated (D9, D13):** Volume, `lode/inspect`, and `lode/maintain` are experimental for v1.0. Volume dogfooding (§4), `volume.Manifest` stability (§2), and the inspection and maintenance gates govern leaving experimental, not the v1.0 tag.
 - **Reclassified (§9):** Blob file completeness is out of scope, because the manifest tracks only the files that Lode writes.
 
@@ -131,10 +131,11 @@ In these criteria, @pithecene observed every recorded evidence entry.
 ### 1. API Surface Freeze
 
 - [ ] No public type, function, or method signature in the v1.0-promised surface has changed for 4+ weeks after first downstream integration (experimental Volume, `lode/inspect`, and `lode/maintain` excluded, D9 and D13)
-  - **Status:** Time-gated. v0.18.6 restarted the window on 2026-11-26 with `ManifestListOptions.Prefetch` (lode#436). v0.19.0 restarted it on 2026-11-29 with `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and the format `1.3.0` constants (D13). The window now passes on 2026-12-27.
+  - **Status:** Time-gated. v0.18.6 restarted the window on 2026-11-26 with `ManifestListOptions.Prefetch` (lode#436). v0.19.0 restarted it on 2026-11-29 with `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and the format `1.3.0` constants (D13). `NewFSRoot` restarted it in v0.21.0 (2026-12-28). The window now passes 2027-01-25.
   - **Evidence:** v0.18.3 adds the dataset option `WithRecordedComponents()`, which Quarry's zstd and SHA-256 writers (quarry#424) needed. No existing signature changes. (2026-11-21, lode)
   - **Evidence:** lode#436 adds `ManifestListOptions.Prefetch`, a bounded prefetch of manifest loads. No existing signature changes, and the manifest format stays the same. (2026-11-26, lode)
   - **Evidence:** v0.19.0 (D13) adds `IndexComplete`, `ManifestListOptions.RequireComplete`, `WithMaxConcurrency`, and protocol constants in `lode`, and places inspection and migration in experimental `lode/inspect` and `lode/maintain`. (2026-11-29, lode)
+  - **Evidence:** v0.21.0 adds `NewFSRoot(root *os.Root, opts ...FSOption)`, which keeps the contract of `NewFS` and changes no existing signature. Outside the Unix platforms it wraps the standard `errors.ErrUnsupported` rather than adding a sentinel. (2026-12-28, lode)
   - **Issue:** lode#175
 
 - [ ] No new sentinel errors added to the v1.0-promised surface for 4+ weeks after first downstream integration (experimental Volume excluded, D9. Freeze window reset: v0.11.0 added `ErrSnapshotExpired` and `ErrHeadUncommitted`)

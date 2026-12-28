@@ -9,6 +9,10 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+---
+
+## [0.21.0] - 2026-12-28
+
 ### Added
 
 - **A filesystem store opens through an `*os.Root`**: `NewFSRoot(root, opts...)` keeps the contract of `NewFS`. It resolves every key through the caller's root, so no key or symbolic link resolves outside the root's directory. A later rename of the path above that directory changes nothing. Outside the Unix platforms it returns an error that matches `errors.ErrUnsupported`. Windows would block the replacement of the `latest` pointer, and js, plan9 and WASI runtimes need not keep a renamed directory. `examples/root_store` shows the call.
@@ -703,7 +707,8 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/lode/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/pithecene/lode/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/pithecene/lode/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/pithecene/lode/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/pithecene/lode/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/pithecene/lode/compare/v0.18.7...v0.19.0
