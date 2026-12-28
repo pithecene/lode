@@ -117,15 +117,19 @@ func NewFS(root string, opts ...FSOption) (RangeStore, error) {
 }
 
 // NewFSRoot creates a filesystem-backed RangeStore in the directory that root holds open. It
-// keeps NewFS's contract, and resolves every key through root, so no key reaches a file outside
-// that directory, even where the path above the directory is replaced after the store opens.
-// The caller keeps root open while it uses the store, and closes it afterwards.
+// keeps NewFS's contract and resolves every key through root, relative to that directory: no key
+// and no symbolic link in the directory resolves to a name outside it, even where the path above
+// the directory is replaced after the store opens. As with os.Root, a mount point or a special
+// file inside the directory stays the file system's. The caller keeps root open while it uses
+// the store, and closes it afterwards.
 //
-// It returns ErrRootStoreUnsupported on Windows, where an os.Root cannot open an object that a
-// later CompareAndSwap may replace while it is read.
+// A nil root, or one that os.OpenRoot did not open, is ErrInvalidArgument. Outside the Unix
+// platforms it returns ErrRootStoreUnsupported: on Windows an os.Root opens objects that a later
+// CompareAndSwap could not replace while they are read, and on js, plan9 and wasip1 a root does
+// not keep its directory across a rename.
 func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
-	if root == nil {
-		return nil, validate.Argument("fs root must not be nil")
+	if root == nil || *root == (os.Root{}) {
+		return nil, validate.Argument("fs root must be opened by os.OpenRoot")
 	}
 	if !rootStoreSupported {
 		return nil, ErrRootStoreUnsupported
@@ -134,29 +138,14 @@ func NewFSRoot(root *os.Root, opts ...FSOption) (RangeStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := statRoot(root)
+	info, err := root.Stat(".")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fs: stat root: %w", err)
 	}
 	if !info.IsDir() {
 		return nil, os.ErrNotExist
 	}
 	return &fsStore{dir: rootDir{root: root}, sync: cfg.sync}, nil
-}
-
-// statRoot describes the directory that root holds. A zero os.Root holds none, and its methods
-// panic, so it is an invalid argument.
-func statRoot(root *os.Root) (info fs.FileInfo, err error) {
-	defer func() {
-		if recover() != nil {
-			info, err = nil, validate.Argument("fs root must be opened by os.OpenRoot")
-		}
-	}()
-	info, err = root.Stat(".")
-	if err != nil {
-		return nil, fmt.Errorf("fs: stat root: %w", err)
-	}
-	return info, nil
 }
 
 func (f *fsStore) Put(_ context.Context, path string, r io.Reader) error {
@@ -345,10 +334,11 @@ func (f *fsStore) List(ctx context.Context, prefix string) ([]string, error) {
 		return nil, err
 	}
 
-	walkRoot, filter := searchPath, ""
+	// Every key that List answers begins with prefix, the canonical form that safePathForPrefix
+	// admitted, so a link at the walk's start that names no key under prefix answers nothing.
+	walkRoot := searchPath
 	if searchPath != "." && !strings.HasSuffix(prefix, "/") {
 		walkRoot = filepath.Dir(searchPath)
-		filter = prefix
 	}
 
 	info, err := f.dir.stat(walkRoot)
@@ -359,7 +349,7 @@ func (f *fsStore) List(ctx context.Context, prefix string) ([]string, error) {
 	var paths []string
 	err = f.walk(ctx, walkRoot, func(name string) {
 		rel := filepath.ToSlash(name)
-		if isTemporary(rel) || (filter != "" && !strings.HasPrefix(rel, filter)) {
+		if isTemporary(rel) || !strings.HasPrefix(rel, prefix) {
 			return
 		}
 		paths = append(paths, rel)
@@ -371,23 +361,32 @@ func (f *fsStore) List(ctx context.Context, prefix string) ([]string, error) {
 }
 
 // walk visits each file at or under name in lexical order, by its native name, without following
-// a symbolic link, as filepath.WalkDir does: a link is a file. A name that does not exist, or
-// that vanishes during the walk, holds no file.
+// a symbolic link, as filepath.WalkDir does: a link is a file. The store's own directory (".")
+// is read through a link to it, which NewFS accepts. A name that does not exist, or that
+// vanishes during the walk, holds no file.
 func (f *fsStore) walk(ctx context.Context, name string, visit func(name string)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := f.dir.lstat(name)
-	if os.IsNotExist(err) {
-		return nil
+	if name != "." {
+		info, err := f.dir.lstat(name)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("fs: list: %w", err)
+		}
+		if !info.IsDir() {
+			visit(name)
+			return nil
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("fs: list: %w", err)
-	}
-	if !info.IsDir() {
-		visit(name)
-		return nil
-	}
+	return f.walkDir(ctx, name, visit)
+}
+
+// walkDir visits each file under the directory name. An entry's type is its own (fsDir.readDir),
+// so it descends into directories alone and never restats an entry.
+func (f *fsStore) walkDir(ctx context.Context, name string, visit func(name string)) error {
 	entries, err := f.dir.readDir(name)
 	if os.IsNotExist(err) {
 		return nil
@@ -396,7 +395,15 @@ func (f *fsStore) walk(ctx context.Context, name string, visit func(name string)
 		return fmt.Errorf("fs: list: %w", err)
 	}
 	for _, e := range entries {
-		if err := f.walk(ctx, filepath.Join(name, e.Name()), visit); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		child := filepath.Join(name, e.Name())
+		if !e.IsDir() {
+			visit(child)
+			continue
+		}
+		if err := f.walkDir(ctx, child, visit); err != nil {
 			return err
 		}
 	}

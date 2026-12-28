@@ -180,10 +180,12 @@ func TestFS_CompareAndSwapKeepsThePointerPrivate(t *testing.T) {
 // directory it refuses every root.
 func TestNewFSRoot_Refusals(t *testing.T) {
 	t.Parallel()
-	if _, err := NewFSRoot(nil); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("NewFSRoot(nil) = %v, want %v", err, ErrInvalidArgument)
+	for name, root := range map[string]*os.Root{"nil": nil, "zero": new(os.Root)} {
+		if _, err := NewFSRoot(root); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("NewFSRoot(%s root) = %v, want %v", name, err, ErrInvalidArgument)
+		}
 	}
-	unsupported := slices.Contains([]string{"windows", "js", "plan9"}, runtime.GOOS)
+	unsupported := slices.Contains([]string{"windows", "js", "plan9", "wasip1"}, runtime.GOOS)
 	if unsupported == rootStoreSupported {
 		t.Fatalf("rootStoreSupported is %t on %s", rootStoreSupported, runtime.GOOS)
 	}
@@ -198,9 +200,6 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 		}
 		return
 	}
-	if _, err := NewFSRoot(new(os.Root)); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("NewFSRoot(zero root) = %v, want %v", err, ErrInvalidArgument)
-	}
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -210,5 +209,57 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 	}
 	if _, err := NewFSRoot(root); err == nil {
 		t.Error("NewFSRoot opened a store on a closed root")
+	}
+}
+
+// A store opened by a path that is a symbolic link to its directory lists the directory's keys,
+// with or without a trailing slash.
+func TestFS_ListsThroughALinkToItsDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("the platform makes no symbolic link: %v", err)
+	}
+	if err := mustFS(t, dir).Put(t.Context(), "a/b", strings.NewReader("1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{link, link + string(filepath.Separator)} {
+		got, err := mustFS(t, root).List(t.Context(), "")
+		if err != nil {
+			t.Fatalf("List through %s: %v", root, err)
+		}
+		if want := []string{"a/b"}; !slices.Equal(got, want) {
+			t.Errorf("List through %s = %v, want %v", root, got, want)
+		}
+	}
+}
+
+// A listing whose prefix names a symbolic link to a directory answers only keys that begin with
+// the prefix: the link is an object of its own name, and the walk never enters it.
+func TestFS_ListAtALinkKeepsItsPrefix(t *testing.T) {
+	t.Parallel()
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "x"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(target, filepath.Join(dir, "alias")); err != nil {
+		t.Skipf("the platform makes no symbolic link: %v", err)
+	}
+	stores := map[string]RangeStore{"path": mustFS(t, dir)}
+	if rootStoreSupported {
+		stores["root"] = openFSRootAt(t, dir)
+	}
+	for name, store := range stores {
+		for prefix, want := range map[string][]string{"alias/": nil, "al": {"alias"}, "alias": {"alias"}} {
+			got, err := store.List(t.Context(), prefix)
+			if err != nil {
+				t.Fatalf("%s store: List(%q): %v", name, prefix, err)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s store: List(%q) = %v, want %v", name, prefix, got, want)
+			}
+		}
 	}
 }
