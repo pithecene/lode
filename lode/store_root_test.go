@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pithecene/lode/internal/errs"
 )
 
 // openFSRootStore is an FS store opened through a root on a fresh temporary directory. It skips
@@ -30,7 +32,7 @@ func openFSRootAt(t *testing.T, dir string, opts ...FSOption) RangeStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = root.Close() })
+	t.Cleanup(func() { errs.DiscardClose(root) })
 	store, err := NewFSRoot(root, opts...)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +165,6 @@ func TestFS_CompareAndSwapKeepsThePointerPrivate(t *testing.T) {
 	}
 	for name, open := range stores {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			dir := t.TempDir()
 			store := open(t, dir)
 			err := store.CompareAndSwap(t.Context(), "latest", "", "1")
@@ -197,7 +198,7 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = opened.Close() })
+	t.Cleanup(func() { errs.DiscardClose(opened) })
 	if _, err := NewFSRoot(opened, nil); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("NewFSRoot with a nil option = %v, want %v", err, ErrInvalidArgument)
 	}
@@ -210,7 +211,7 @@ func TestNewFSRoot_Refusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = root.Close() })
+		t.Cleanup(func() { errs.DiscardClose(root) })
 		if _, err := NewFSRoot(root); !errors.Is(err, ErrRootStoreUnsupported) {
 			t.Errorf("NewFSRoot on %s = %v, want %v", runtime.GOOS, err, ErrRootStoreUnsupported)
 		}
