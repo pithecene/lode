@@ -11,7 +11,7 @@ require (
 	github.com/go-openapi/testify/v2 v2.5.1
 	github.com/klauspost/compress v1.20.2
 	github.com/parquet-go/parquet-go v0.27.0
-	golang.org/x/sys v0.38.0
+	golang.org/x/sys v0.44.0
 )
 
 require (
