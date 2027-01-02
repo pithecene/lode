@@ -11,6 +11,15 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.20.2] - 2027-01-02
+
+### Security
+
+- **Crafted brotli data in a Parquet file no longer crashes or hangs a read**: Lode upgrades `github.com/andybalholm/brotli` to v1.2.7, which resolves GHSA-c9gr-gmg4-2vqv (GO-2026-6888). In earlier releases of that module, crafted brotli data made the decoder panic or loop without end. Lode's Parquet codec encodes no brotli columns, but it decodes them in a file that another program wrote.
+- **Windows system calls**: Lode upgrades `golang.org/x/sys` to v0.44.0, which resolves GO-2026-5024, an integer overflow in `windows.NewNTUnicodeString`. Lode does not call that function.
+
+---
+
 ## [0.20.1] - 2026-12-13
 
 ### Security
@@ -699,7 +708,8 @@ and Lode adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- jscpd:ignore-start -->
 
-[Unreleased]: https://github.com/pithecene/lode/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/pithecene/lode/compare/v0.20.2...HEAD
+[0.20.2]: https://github.com/pithecene/lode/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/pithecene/lode/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/pithecene/lode/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/pithecene/lode/compare/v0.18.7...v0.19.0
